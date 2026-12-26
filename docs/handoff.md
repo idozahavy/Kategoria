@@ -17,7 +17,6 @@ Asked for: fix all connection issues and bugs, suggest improvements, and make su
 
 1. Deploy (needs Ido's go-ahead), then `node tools/room-faults.mjs --base https://kategoria.pages.dev/`, which adds the TURN relay check.
 2. Play one game with a real iPhone and a real Android phone.
-3. T-001, Ido's stamp: 3 mockups are drawn; build only the one Ido picks.
 
 **Decided**
 

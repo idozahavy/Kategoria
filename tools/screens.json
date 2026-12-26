@@ -1,4 +1,30 @@
 {
+  "home": {
+    "description": "Home screen with the IDO. mark in the top corner",
+    "vars": { "lang": "en" },
+    "tabs": {
+      "app": {
+        "url": "http://localhost:5180/",
+        "storage": { "categories-ui-language": "en" }
+      }
+    },
+    "steps": [
+      { "tab": "app", "js": "localStorage.setItem('categories-ui-language', '{{lang}}');" },
+      {
+        "tab": "app",
+        "reload": "http://localhost:5180/",
+        "js": "await __cap.waitFor(() => document.querySelector('.maker img')); await __cap.sleep(1500);"
+      }
+    ],
+    "capture": [{ "tab": "app", "name": "screen" }]
+  },
+  "home-he": {
+    "template": "home",
+    "description": "Home screen in Hebrew (RTL): the mark moves to the top left",
+    "vars": { "lang": "he" },
+    "capture": [{ "tab": "app", "name": "screen" }]
+  },
+
   "setup-robot": {
     "description": "New game, players step: one empty human row plus a robot (the 'Me' placeholder)",
     "tabs": {

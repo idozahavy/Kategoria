@@ -310,10 +310,18 @@ async function shoot(cdp, tab, screenName, shot) {
   for (const width of shot.widths ?? widths) {
     await setWidth(cdp, tab, width);
     for (const theme of themes) {
+      // The device's setting, which the app follows by itself while no theme was
+      // picked: painting it on from outside would leave the app's own state behind.
+      await cdp.send(
+        'Emulation.setEmulatedMedia',
+        { features: [{ name: 'prefers-color-scheme', value: theme }] },
+        tab.sessionId,
+      );
+      await sleep(100);
       await evaluate(
         cdp,
         tab,
-        `document.documentElement.dataset.theme = '${theme}';
+        `if (document.documentElement.dataset.theme !== '${theme}') throw new Error('the app did not switch to ${theme}');
          ${shot.scrollTo ? `document.querySelector(${JSON.stringify(shot.scrollTo)})?.scrollIntoView({ block: 'center', behavior: 'instant' });` : ''}`,
       );
       await sleep(shot.settle ?? 700);

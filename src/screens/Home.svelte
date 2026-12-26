@@ -9,6 +9,7 @@
   import { chooseTheme, theme } from '../lib/theme';
   import Button from '../lib/ui/Button.svelte';
   import Chip from '../lib/ui/Chip.svelte';
+  import MakerMark from '../lib/ui/MakerMark.svelte';
   import Wordmark from '../lib/ui/Wordmark.svelte';
 
   /** The brand name as the wordmark spells it — the same in every language. */
@@ -74,6 +75,8 @@
     <Chip on={false} onclick={() => screen.set('leaderboard')}>🏆 {$t('board.title')}</Chip>
     <Chip on={false} onclick={() => screen.set('learned')}>📚 {$t('learned.title')}</Chip>
   </div>
+
+  <div class="maker"><MakerMark /></div>
 </div>
 
 <style>
@@ -110,5 +113,24 @@
   }
   .globe {
     font-size: var(--font-size-h2);
+  }
+  /* Last for screen readers, first to the eye: its own row above the name on a
+     phone, the corner of the page where there is room beside the column. */
+  .maker {
+    order: -1;
+    align-self: flex-end;
+    margin-block-end: auto;
+  }
+  /* Takes the same free space below as .maker does above: the rest stays centred. */
+  .languages:nth-last-child(2) {
+    margin-block-end: auto;
+  }
+  @media (min-width: 600px) {
+    .maker {
+      position: absolute;
+      inset-block-start: var(--space-5);
+      inset-inline-end: var(--space-5);
+      margin: 0;
+    }
   }
 </style>
