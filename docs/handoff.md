@@ -6,7 +6,7 @@ State of the work in this repo. Open tasks also live in [TODO.md](../TODO.md).
 
 Asked for: fix all connection issues and bugs, suggest improvements, and make sure connection problems show up in analytics.
 
-**Done, not deployed**
+**Done, deployed on 2026-12-26**
 
 - Scoring ties, word matching, extra rounds, save failures.
 - Phones-join: a dropped phone keeps its seat, reconnects by itself for 10 minutes and loses no words or votes; a reloaded host gets its lobby or game back; a round never waits forever for a phone that is gone; the lobby holds 20 seats.
@@ -15,8 +15,7 @@ Asked for: fix all connection issues and bugs, suggest improvements, and make su
 
 **Next**
 
-1. Deploy (needs Ido's go-ahead), then `node tools/room-faults.mjs --base https://kategoria.pages.dev/`, which adds the TURN relay check.
-2. Play one game with a real iPhone and a real Android phone.
+1. Play one game with a real iPhone and a real Android phone.
 
 **Decided**
 
