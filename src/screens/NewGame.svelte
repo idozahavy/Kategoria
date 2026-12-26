@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { get } from 'svelte/store';
 
-  import { trackEvent } from '../lib/analytics';
+  import { trackGameStart } from '../lib/analytics';
   import { AVATAR_EMOJI, fileToAvatar } from '../lib/avatar';
   import { BOT_AVATAR } from '../lib/bot';
   import { CATEGORY_EMOJI } from '../lib/categories';
@@ -19,6 +19,7 @@
     startNextRound,
     TIMER_OPTIONS,
   } from '../lib/game';
+  import { forgetGuestSeat } from '../lib/guestsession';
   import { hostRoom } from '../lib/hosting';
   import { availablePacks, categoryName, getPack, t, tn, uiLanguage } from '../lib/i18n';
   import { forgetLobby, readSavedLobby, rememberLobby } from '../lib/lobby';
@@ -44,6 +45,7 @@
   import Button from '../lib/ui/Button.svelte';
   import Chip from '../lib/ui/Chip.svelte';
   import Modal from '../lib/ui/Modal.svelte';
+  import PhoneOffIcon from '../lib/ui/PhoneOffIcon.svelte';
   import Select from '../lib/ui/Select.svelte';
   import Stepper from '../lib/ui/Stepper.svelte';
   import TextInput from '../lib/ui/TextInput.svelte';
@@ -493,17 +495,9 @@
     startNextRound(state);
     persistGame(state);
     game.set(state);
-    trackEvent('game_start', {
-      players: finalPlayers.length,
-      bots: finalPlayers.filter((p) => p.isBot === true).length,
-      language: gameLanguage,
-      mode,
-      remote: isRemote,
-      // 0 = endless / no timer; keep every field one type so the dashboard aggregates.
-      rounds: isEndless ? 0 : roundCount,
-      endless: isEndless,
-      timer: timerSeconds ?? 0,
-    });
+    // Playing here now: a reload must not take this tab back to a room it once joined.
+    forgetGuestSeat();
+    trackGameStart(state);
     screen.set('round');
   }
 </script>
@@ -619,15 +613,27 @@
             {#each guestList as g (g.playerId)}
               <span class="roster-chip" class:away={g.isAway === true}>
                 <Avatar name={g.name} avatar={g.avatar} size={22} />
-                {g.isAway === true ? '📴 ' : ''}{g.name}
+                {#if g.isAway === true}<PhoneOffIcon />{/if}
+                {g.name}
                 {#if g.isAway === true}
+                  <span class="visually-hidden">({$t('player.away')})</span>
                   <button
                     type="button"
                     class="chip-remove"
                     aria-label="{$t('common.remove')}: {g.name}"
                     onclick={() => room?.removeSeat(g.playerId)}
                   >
-                    ✕
+                    <!-- Drawn, not typed: a text ✕ comes out faint and tiny here. -->
+                    <svg
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.5"
+                      stroke-linecap="round"
+                      aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" /></svg
+                    >
                   </button>
                 {/if}
               </span>
@@ -856,7 +862,8 @@
     {:else}
       {#if playStyle === 'remote' && awayNames.length > 0}
         <p class="away-note">
-          📴 {$t('lobby.away').replace('{names}', awayNames.join(', '))}
+          <PhoneOffIcon />
+          {$t('lobby.away').replace('{names}', awayNames.join(', '))}
         </p>
       {/if}
       <Button variant="accent" block disabled={starting} onclick={startGame}
@@ -909,7 +916,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
-    overflow-y: auto;
   }
   .players-list {
     display: flex;
@@ -1138,6 +1144,7 @@
     font-size: var(--font-size-display);
     font-weight: var(--font-weight-display);
     line-height: var(--line-height-display);
+    direction: ltr; /* Latin letters: their spacing trails on the right in RTL pages too */
     letter-spacing: 0.25em;
     padding-inline-start: 0.25em; /* visually recenters the letter-spaced code */
     color: var(--color-primary);
@@ -1166,6 +1173,14 @@
     border-style: dashed;
     color: var(--color-muted);
   }
+  /* A full touch target that overlaps the chip's padding, so an away chip stays
+     as tall as the others. Square corners: a round one loses taps at its edges. */
+  .roster-chip .chip-remove {
+    margin-block: calc(-1 * var(--space-2));
+    margin-inline-end: calc(-1 * var(--space-2));
+    border-radius: var(--radius-sm);
+    color: var(--color-text);
+  }
   .footer {
     flex-shrink: 0;
   }
@@ -1174,6 +1189,7 @@
     font-size: var(--font-size-small);
     font-weight: var(--font-weight-subheading);
     text-align: center;
+    text-wrap: balance;
     margin-block-end: var(--space-2);
   }
   .step-error {
@@ -1209,6 +1225,29 @@
       font-size: var(--font-size-h2);
       padding-block: var(--space-2);
       padding-inline: var(--space-4);
+    }
+  }
+  /* A laptop or a browser window on the TV is wide but short: the code keeps its
+     size, the QR shrinks beside its caption, and who joined stays above the fold. */
+  @media (min-width: 601px) and (max-height: 1000px) {
+    .code-card {
+      --qr-size: 200px; /* no smaller: the phones have to scan it */
+      flex-flow: row wrap;
+      justify-content: center;
+      gap: var(--space-2) var(--space-4);
+      padding: var(--space-4);
+    }
+    .code-card .code-label:first-child,
+    .room-code {
+      inline-size: 100%;
+      text-align: center;
+    }
+    .qr {
+      inline-size: var(--qr-size);
+      margin-block-start: 0;
+    }
+    .qr + .code-label {
+      max-inline-size: calc(100% - var(--qr-size) - var(--space-4));
     }
   }
 </style>

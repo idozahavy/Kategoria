@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ABSENT_AFTER_MS,
+  ALL_GONE_AFTER_MS,
   createRoom,
   type GuestInfo,
   type HostRoom,
@@ -402,7 +403,7 @@ describe('presentIds: who the game waits for', () => {
     const { room, peer, ida, ido, bo } = await threePlayers();
     const all = [ida.playerId, ido.playerId, bo.playerId];
     for (const p of [ida, ido, bo]) p.conn.emit('close');
-    vi.advanceTimersByTime(10 * 60_000); // the host slept, or lost its network
+    vi.advanceTimersByTime(ALL_GONE_AFTER_MS - 1000);
     expect(room.connectedIds()).toEqual([]);
     expect(room.presentIds()).toEqual(all);
 
@@ -411,6 +412,41 @@ describe('presentIds: who the game waits for', () => {
     expect(room.presentIds()).toEqual(all);
     passWithPings(1000, back.conn);
     expect(room.presentIds()).toEqual([ida.playerId]);
+  });
+
+  it('gives up on everyone after 2 min on the broker without a single phone', async () => {
+    const { room, peer, ida, ido, bo } = await threePlayers();
+    for (const p of [ida, ido, bo]) p.conn.emit('close');
+    vi.advanceTimersByTime(ALL_GONE_AFTER_MS - 1);
+    expect(room.presentIds()).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(room.presentIds()).toEqual([]);
+    // One coming back after all starts the wait for the others over.
+    connectAndHello(peer, 'Ida', { deviceId: 'dev-ida' });
+    expect(room.presentIds()).toHaveLength(3);
+  });
+
+  it('waits on while the room is off the broker, and 2 full minutes once it is back', async () => {
+    const { room, peer, ida, ido, bo } = await threePlayers();
+    for (const p of [ida, ido, bo]) p.conn.emit('close');
+    peer.dropBroker();
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(room.status()).toBe('offline');
+    expect(room.presentIds()).toHaveLength(3);
+    peer.emit('open');
+    vi.advanceTimersByTime(ALL_GONE_AFTER_MS - 1);
+    expect(room.presentIds()).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(room.presentIds()).toEqual([]);
+  });
+
+  it('time the host slept through does not count, even before it hears that its links are dead', async () => {
+    const { room } = await threePlayers();
+    vi.setSystemTime(Date.now() + 60 * 60_000); // asleep: no timers, no 'disconnected' yet
+    expect(room.status()).toBe('online');
+    expect(room.presentIds()).toHaveLength(3);
+    vi.advanceTimersByTime(ALL_GONE_AFTER_MS);
+    expect(room.presentIds()).toEqual([]);
   });
 
   it('a host that slept waits again once the first phone is heard, with every link still open', async () => {

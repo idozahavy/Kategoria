@@ -10,6 +10,11 @@ import type { GameState, RoundState } from './types';
 export const STOP_GRACE_MS = 3000;
 /** The longest it waits for a phone that is gone but expected back. */
 export const STOP_MAX_MS = 15_000;
+/**
+ * The same with STOP_MAX_MS running only from the first phone back, which a
+ * reloaded host has to wait for: whatever happens, the round closes by then.
+ */
+export const STOP_HARD_MAX_MS = 40_000;
 
 /** Who is where, as far as the round is concerned. */
 export interface PhoneStatus {
@@ -47,24 +52,38 @@ export interface StopWait {
   startedAt: number;
   /** The grace runs from here: a phone that comes back gets it in full. */
   graceFrom: number;
+  /** STOP_MAX_MS runs from here; null while the first phone is still to come back. */
+  maxFrom: number | null;
 }
 
-export function startStopWait(now: number): StopWait {
-  return { startedAt: now, graceFrom: now };
+/**
+ * `hasSeenPhone` is false when the host page reloaded and no phone has reached
+ * it since. It lost the drafts then, so closing without the phones would lose
+ * the words, and they can't be back before the room is.
+ */
+export function startStopWait(now: number, hasSeenPhone: boolean): StopWait {
+  return { startedAt: now, graceFrom: now, maxFrom: hasSeenPhone ? now : null };
 }
 
 /**
  * One look at the phones while the round is ending. It closes after the grace,
- * and later (up to STOP_MAX_MS) while a phone that still has words to send is
- * reconnecting.
+ * and later (up to STOP_MAX_MS, or STOP_HARD_MAX_MS after a host reload) while
+ * a phone that still has words to send is reconnecting.
  */
 export function checkStopWait(
   wait: StopWait,
   phones: PhoneStatus,
   now: number,
 ): { wait: StopWait; isOver: boolean } {
-  const next = isMissingPhone(phones) ? { ...wait, graceFrom: now } : wait;
-  const isOver = now - next.graceFrom >= STOP_GRACE_MS || now - next.startedAt >= STOP_MAX_MS;
+  const next: StopWait = {
+    startedAt: wait.startedAt,
+    graceFrom: isMissingPhone(phones) ? now : wait.graceFrom,
+    maxFrom: wait.maxFrom ?? (phones.connectedIds.length > 0 ? now : null),
+  };
+  const isOver =
+    now - next.graceFrom >= STOP_GRACE_MS ||
+    (next.maxFrom !== null && now - next.maxFrom >= STOP_MAX_MS) ||
+    now - next.startedAt >= STOP_HARD_MAX_MS;
   return { wait: next, isOver };
 }
 

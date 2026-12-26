@@ -208,6 +208,7 @@
   function joinErrorKey(e: unknown): string {
     if (e instanceof Error && e.message === 'not-found') return 'join.error.notFound';
     if (e instanceof Error && e.message === 'started') return 'join.error.started';
+    if (e instanceof Error && e.message === 'full') return 'join.error.full';
     return 'join.error.network';
   }
 
@@ -707,11 +708,13 @@
   {:else if phase === 'connecting'}
     <Spinner label={$t('join.connecting')} />
   {:else if phase === 'reconnecting'}
-    <Spinner emoji="📶" label={$t('join.reconnecting')} />
-    <div class="reconnect-actions">
-      <p class="muted" aria-live="polite">
-        {isReconnectSlow ? $t('join.reconnecting.hint') : ''}
+    <Spinner emoji="📶" label={$t('join.reconnecting')}>
+      <!-- Always laid out, so nothing moves when it shows up. -->
+      <p class="reconnect-hint" class:is-shown={isReconnectSlow}>
+        {$t('join.reconnecting.hint')}
       </p>
+    </Spinner>
+    <div class="reconnect-actions">
       <Button variant="ghost" onclick={leave}>{$t('join.leave')}</Button>
     </div>
   {:else if phase === 'lobby'}
@@ -1082,20 +1085,28 @@
     padding-inline: var(--space-4);
     padding-block: var(--space-2);
   }
+  .reconnect-hint {
+    color: var(--color-muted);
+    text-wrap: balance;
+    visibility: hidden;
+  }
+  .reconnect-hint.is-shown {
+    visibility: visible;
+  }
   .reconnect-actions {
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--space-3);
-    text-align: center;
+    justify-content: center;
   }
   .modal-text {
     font-weight: var(--font-weight-subheading);
     margin-block-end: var(--space-4);
   }
+  /* Stacked like the app's other long-labelled dialogs: side by side,
+     "Leave the game" wraps in half the panel's width. */
   .modal-actions {
     display: flex;
-    gap: var(--space-3);
+    flex-direction: column;
+    gap: var(--space-2);
   }
   .speed-note {
     text-align: center;

@@ -70,7 +70,8 @@ export const es: LanguagePack = {
     'lobby.joined.many': '{n} dentro',
     'lobby.joined.other': '{n} dentro',
     'lobby.opening': 'Abriendo una sala…',
-    'lobby.away': 'Sin conexión ahora: {names}. Puedes empezar — ¡su sitio está guardado!',
+    'lobby.away': 'Sin conexión ahora: {names}. Puedes empezar\u00a0— ¡su sitio está guardado!',
+    'player.away': 'sin conexión',
     'setup.mode': '¿Cómo queréis jugar?',
     'setup.mode.classic': 'Todas las categorías, una letra',
     'setup.mode.classic.hint': 'Lo de siempre: ¡rellena todas las categorías!',
@@ -216,6 +217,7 @@ export const es: LanguagePack = {
     'join.error.disconnected': '¡Se perdió la conexión! Toca "Intentar otra vez" para volver.',
     'join.error.started':
       'Esa partida ya empezó. Solo sus jugadores pueden volver, con el mismo nombre.',
+    'join.error.full': '¡Esta sala está llena!',
     'join.error.codeLetters': 'Los códigos de sala solo usan letras de la A a la Z, como ABCD.',
     'join.error.codeLength': 'Los códigos de sala tienen 4 letras: ¡mira la pantalla grande!',
     'room.offline': 'Sala sin conexión — reconectando… Los móviles no pueden unirse ahora.',
@@ -226,7 +228,7 @@ export const es: LanguagePack = {
 
     'setup.voting': 'Votar palabras',
     'setup.voting.devices': 'Votar en los móviles',
-    'setup.voting.devices.hint': 'Todos tocan 👍 o 👎 — si la mitad o más dice sí, cuenta',
+    'setup.voting.devices.hint': 'Todos tocan 👍 o 👎\u00a0— si la mitad o más dice sí, cuenta',
     'setup.voting.host': 'Decidir en la pantalla grande',
     'setup.voting.host.hint': 'Habladlo y tocad juntos',
     'review.vote.phones': '¡Votad en vuestros móviles!',

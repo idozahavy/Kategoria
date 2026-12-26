@@ -93,7 +93,8 @@ export const ar: LanguagePack = {
     'lobby.joined.many': 'انضم {n} لاعبًا',
     'lobby.joined.other': 'انضم {n} لاعب',
     'lobby.opening': 'جارٍ فتح غرفة…',
-    'lobby.away': 'غير متصلين الآن: {names}. يمكنك البدء — مكانهم محفوظ!',
+    'lobby.away': 'غير متصلين الآن: {names}. يمكنك البدء\u00a0— مكانهم محفوظ!',
+    'player.away': 'بلا اتصال',
     'setup.mode': 'كيف تريدون اللعب؟',
     'setup.mode.classic': 'كل الفئات، حرف واحد',
     'setup.mode.classic.hint': 'الطريقة المعتادة — املأ كل فئة!',
@@ -235,6 +236,7 @@ export const ar: LanguagePack = {
     'join.error.hostLeft': 'انتهت اللعبة.',
     'join.error.disconnected': 'انقطع الاتصال! اضغط "حاول مرة أخرى" للعودة.',
     'join.error.started': 'بدأت هذه اللعبة بالفعل. يمكن للاعبيها فقط العودة، بالاسم نفسه.',
+    'join.error.full': 'هذه الغرفة ممتلئة!',
     'join.error.codeLetters':
       'رمز الغرفة بأحرف إنجليزية، مثل ABCD — بدّل لوحة المفاتيح إلى الإنجليزية.',
     'join.error.codeLength': 'رمز الغرفة من 4 أحرف — تحقق من الشاشة الكبيرة!',
@@ -245,7 +247,7 @@ export const ar: LanguagePack = {
 
     'setup.voting': 'التصويت على الكلمات',
     'setup.voting.devices': 'التصويت على الهواتف',
-    'setup.voting.devices.hint': 'الجميع يضغط 👍 أو 👎 — إذا وافق النصف أو أكثر تُحتسب الكلمة',
+    'setup.voting.devices.hint': 'الجميع يضغط 👍 أو 👎\u00a0— إذا وافق النصف أو أكثر تُحتسب الكلمة',
     'setup.voting.host': 'القرار على الشاشة الكبيرة',
     'setup.voting.host.hint': 'تناقشوا واضغطوا معًا',
     'review.vote.phones': 'صوّتوا على هواتفكم!',

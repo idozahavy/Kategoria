@@ -28,6 +28,7 @@
   import Button from '../lib/ui/Button.svelte';
   import Card from '../lib/ui/Card.svelte';
   import Modal from '../lib/ui/Modal.svelte';
+  import PhoneOffIcon from '../lib/ui/PhoneOffIcon.svelte';
   import ScoreRow from '../lib/ui/ScoreRow.svelte';
   import Spinner from '../lib/ui/Spinner.svelte';
   import TopBar from '../lib/ui/TopBar.svelte';
@@ -301,6 +302,8 @@
   function finalize() {
     if (scored || !$game) return;
     scored = true;
+    // A reload on the results comes through here again, with the round already done.
+    if (round && round.phase !== 'done') trackEvent('round_end', { round: round.index + 1 });
     updateGame((g) => {
       const r = g.rounds[g.currentRound];
       if (r) scoreRound(g, r);
@@ -370,7 +373,6 @@
   function next() {
     if (advancing) return;
     advancing = true;
-    trackEvent('round_end', { round: ($game?.currentRound ?? 0) + 1 });
     updateGame((g) => {
       startNextRound(g);
     });
@@ -380,14 +382,6 @@
   function finish() {
     if (advancing) return;
     advancing = true;
-    const roundsPlayed = ($game?.currentRound ?? 0) + 1;
-    // The last round ends here, not in `next()` — report it before the game.
-    trackEvent('round_end', { round: roundsPlayed });
-    trackEvent('game_finish', {
-      roundsPlayed,
-      players: players.length,
-      remote: isRemote,
-    });
     screen.set('scoreboard');
   }
 
@@ -502,8 +496,13 @@
           {@const choice = ballots[p.id]}
           {@const away = choice === undefined && !connectedVoters.includes(p.id)}
           <span class="ballot" class:yes={choice === 'yes'} class:no={choice === 'no'} class:away>
-            {choice === 'yes' ? '👍' : choice === 'no' ? '👎' : away ? '📴' : '⏳'}
+            {#if away}<PhoneOffIcon />{:else}{choice === 'yes'
+                ? '👍'
+                : choice === 'no'
+                  ? '👎'
+                  : '⏳'}{/if}
             {p.name}
+            {#if away}<span class="visually-hidden">({$t('player.away')})</span>{/if}
           </span>
         {/each}
       </div>
@@ -513,7 +512,7 @@
         <Button variant="secondary" block onclick={() => onVoteTap(true)}
           >{$t('review.vote.yes')}</Button
         >
-        <Button variant="ghost" block onclick={() => onVoteTap(false)}
+        <Button variant="secondary" block onclick={() => onVoteTap(false)}
           >{$t('review.vote.no')}</Button
         >
       </div>
@@ -620,6 +619,9 @@
     margin-block-end: var(--space-3);
   }
   .ballot {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
     background: var(--color-surface);
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-pill);
@@ -639,8 +641,10 @@
     border-color: var(--color-danger);
   }
   .ballot.away {
-    color: var(--color-muted);
+    background: transparent;
+    border-color: var(--color-border-strong);
     border-style: dashed;
+    color: var(--color-muted);
   }
   .vote-progress {
     color: var(--color-muted);

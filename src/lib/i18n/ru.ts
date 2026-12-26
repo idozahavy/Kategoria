@@ -70,7 +70,8 @@ export const ru: LanguagePack = {
     'lobby.joined.many': 'Зашли: {n}',
     'lobby.joined.other': 'Зашли: {n}',
     'lobby.opening': 'Открываем комнату…',
-    'lobby.away': 'Сейчас не в сети: {names}. Можно начинать — их место сохранится!',
+    'lobby.away': 'Сейчас не в сети: {names}. Можно начинать\u00a0— их место сохранится!',
+    'player.away': 'не в сети',
     'setup.mode': 'Как будем играть?',
     'setup.mode.classic': 'Все категории, одна буква',
     'setup.mode.classic.hint': 'Как обычно — заполни каждую категорию!',
@@ -197,7 +198,7 @@ export const ru: LanguagePack = {
     'join.nameLabel': 'Твоё имя',
     'join.go': 'Войти!',
     'join.connecting': 'Заходим…',
-    'join.reconnecting': 'Связь потеряна — переподключаемся…',
+    'join.reconnecting': 'Связь потеряна\u00a0— переподключаемся…',
     'join.reconnecting.hint':
       'Всё ещё пробуем… Не выключайте большой экран и держись поближе к Wi-Fi.',
     'join.leaveConfirm':
@@ -216,6 +217,7 @@ export const ru: LanguagePack = {
     'join.error.disconnected': 'Связь пропала! Нажми «Попробовать снова», чтобы вернуться.',
     'join.error.started':
       'Эта игра уже началась. Вернуться могут только её игроки — под тем же именем.',
+    'join.error.full': 'В этой комнате нет мест!',
     'join.error.codeLetters':
       'Код комнаты — английские буквы, например ABCD. Переключи клавиатуру на английский.',
     'join.error.codeLength': 'В коде комнаты 4 буквы — посмотри на большой экран!',
@@ -227,7 +229,7 @@ export const ru: LanguagePack = {
     'setup.voting': 'Голосование за слова',
     'setup.voting.devices': 'Голосовать на телефонах',
     'setup.voting.devices.hint':
-      'Каждый нажимает 👍 или 👎 — половина и больше «за», и слово засчитано',
+      'Каждый нажимает 👍 или 👎\u00a0— половина и больше «за», и слово засчитано',
     'setup.voting.host': 'Решать на большом экране',
     'setup.voting.host.hint': 'Обсудите и нажмите вместе',
     'review.vote.phones': 'Голосуйте на телефонах!',

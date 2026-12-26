@@ -1,6 +1,15 @@
 <script lang="ts">
-  /** Loading state (scheme S1): a spinning ring with its words visible underneath. */
-  let { label, emoji = '' }: { label: string; emoji?: string } = $props();
+  import type { Snippet } from 'svelte';
+
+  /**
+   * Loading state (scheme S1): a spinning ring with its words visible
+   * underneath; `children` adds a helper line right below them.
+   */
+  let {
+    label,
+    emoji = '',
+    children,
+  }: { label: string; emoji?: string; children?: Snippet } = $props();
 </script>
 
 <div class="spinner-wrap" role="status">
@@ -9,6 +18,7 @@
     {#if emoji !== ''}<span aria-hidden="true">{emoji}</span>{/if}
     {label}
   </p>
+  {@render children?.()}
 </div>
 
 <style>
@@ -33,6 +43,7 @@
   .label {
     font-weight: var(--font-weight-subheading);
     color: var(--color-muted);
+    text-wrap: balance;
   }
   @keyframes spin {
     to {

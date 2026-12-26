@@ -6,7 +6,7 @@
  * ad blocker or offline start simply drops the counts.
  */
 
-import type { Screen } from './types';
+import type { GameState, Screen } from './types';
 
 type UmamiValue = string | number | boolean;
 export type UmamiData = Record<string, UmamiValue>;
@@ -39,10 +39,16 @@ export type AnalyticsEvent =
   | 'room_create_fail'
   /** The host's room is findable again after the broker dropped it: { ms }. */
   | 'room_back'
-  /** A player joined, or was told they couldn't: { ms, turn } and { reason, ms, turn }. */
+  /**
+   * A player joined, or was told they couldn't: { ms, turn } and { reason, ms, turn }.
+   * Plus `rejoin: true` for a reloaded phone, which is not one more player.
+   */
   | 'room_join'
   | 'room_join_fail'
-  /** A phone that lost its room is back, or isn't: { ms, tries, phase } and { …, reason }. */
+  /**
+   * A phone that lost its room is back, or isn't: { ms, tries, phase } and
+   * { …, reason }. Giving up on the final scores is no loss and not reported.
+   */
   | 'link_back'
   | 'link_gave_up';
 
@@ -136,5 +142,21 @@ export function trackScreen(screen: Screen): void {
 export function trackEvent(name: AnalyticsEvent, data?: UmamiData): void {
   dispatch((api) => {
     void api.track(name, data);
+  });
+}
+
+/** Reports a game that starts now, from the setup screen or as a rematch. */
+export function trackGameStart({ players, settings }: GameState): void {
+  const isEndless = settings.isEndless === true;
+  trackEvent('game_start', {
+    players: players.length,
+    bots: players.filter((p) => p.isBot === true).length,
+    language: settings.language,
+    mode: settings.mode,
+    remote: settings.isRemote === true,
+    // 0 = endless / no timer; keep every field one type so the dashboard aggregates.
+    rounds: isEndless ? 0 : settings.roundCount,
+    endless: isEndless,
+    timer: settings.timerSeconds ?? 0,
   });
 }

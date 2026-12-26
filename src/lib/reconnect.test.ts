@@ -227,6 +227,12 @@ describe("'started': no seat for this phone", () => {
     expect(onGiveUp).toHaveBeenCalledExactlyOnceWith(new Error('started'));
   });
 
+  it('a full lobby is such an answer too', async () => {
+    const { onGiveUp } = start();
+    await failFor(30_500, 'full');
+    expect(onGiveUp).toHaveBeenCalledExactlyOnceWith(new Error('full'));
+  });
+
   it('starts counting again after any other answer', async () => {
     const { onGiveUp } = start();
     await failFor(16_000, 'started');

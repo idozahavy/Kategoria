@@ -4,6 +4,7 @@
   import { trackEvent } from '../lib/analytics';
   import { deleteGame, listSaves, loadGame } from '../lib/db';
   import { screenForGame } from '../lib/game';
+  import { forgetGuestSeat } from '../lib/guestsession';
   import { reopenGameRoom } from '../lib/hosting';
   import { t } from '../lib/i18n';
   import { game, persistGame, screen } from '../lib/stores';
@@ -51,6 +52,8 @@
       }
       // Its room comes back under the old code, so the phones find their seats.
       if (!(await reopenGameRoom(loaded, () => !isGone))) return;
+      // Playing here now: a reload must not take this tab back to a room it once joined.
+      forgetGuestSeat();
       trackEvent('game_resume', { remote: loaded.settings.isRemote === true });
       resumeTurnClock(loaded, Date.now());
       // Saved at once: a reload before the next word would read the old clock.

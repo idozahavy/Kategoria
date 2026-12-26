@@ -1,4 +1,4 @@
-import { trackEvent } from './analytics';
+import { trackEvent, type UmamiData } from './analytics';
 import { hasTurnServers, KEEP_SEAT } from './p2p';
 
 /**
@@ -17,7 +17,7 @@ export const REJOIN_BUDGET_MS = 60_000;
 /** From here on the player gets a hint about what helps. */
 export const SLOW_AFTER_MS = 30_000;
 /**
- * 'started' (no seat for this phone) is believed once it was the only answer
+ * A refusal (no seat for this phone) is believed once it was the only answer
  * for this long: the host needs 12 s to see that the phone's old link is dead.
  */
 export const REFUSED_FINAL_MS = 20_000;
@@ -51,8 +51,9 @@ export interface Connecting {
   cancel(isLeaving: boolean): void;
 }
 
+/** The host answered, and has no seat for this phone. */
 export function isRefusal(error: unknown): boolean {
-  return error instanceof Error && error.message === 'started';
+  return error instanceof Error && (error.message === 'started' || error.message === 'full');
 }
 
 export function startConnecting<S extends Droppable>(plan: ConnectPlan<S>): Connecting {
@@ -166,7 +167,7 @@ export type LinkPhase = 'lobby' | 'entry' | 'waiting' | 'vote' | 'results' | 'sc
 /** The bare reasons joinRoom rejects with; anything else never leaves the phone. */
 function joinFailReason(error: unknown): string {
   const reason = error instanceof Error ? error.message : '';
-  return reason === 'not-found' || reason === 'started' ? reason : 'network';
+  return reason === 'not-found' || isRefusal(error) ? reason : 'network';
 }
 
 /** The player pressed Join (one attempt), or this page was reloaded in a room (`isRejoin`). */
@@ -175,17 +176,18 @@ export function startJoining<S extends Droppable>(
   { isRejoin }: { isRejoin: boolean },
 ): Connecting {
   const startedAt = Date.now();
-  const report = (): { ms: number; turn: boolean } => ({
+  const report = (): UmamiData => ({
     ms: Math.round(Date.now() - startedAt),
     turn: hasTurnServers(),
+    // Back in after a reload is not one more player.
+    ...(isRejoin ? { rejoin: true } : {}),
   });
   return startConnecting({
     ...plan,
     budgetMs: isRejoin ? REJOIN_BUDGET_MS : 0,
     isImmediate: true,
     onJoined: (session) => {
-      // Back in after a reload is not one more player.
-      if (!isRejoin) trackEvent('room_join', report());
+      trackEvent('room_join', report());
       plan.onJoined(session);
     },
     onGiveUp: (error) => {
@@ -206,6 +208,8 @@ export function startReconnecting<S extends Droppable>(
   const report = (name: 'link_back' | 'link_gave_up', reason?: string): void => {
     if (isReported) return;
     isReported = true;
+    // The game was over: a host closing the page after it is no lost player.
+    if (name === 'link_gave_up' && phase === 'scores') return;
     const ms = Math.round(Date.now() - droppedAt);
     trackEvent(name, { ms, tries, phase, ...(reason === undefined ? {} : { reason }) });
   };
@@ -222,7 +226,7 @@ export function startReconnecting<S extends Droppable>(
       plan.onJoined(session);
     },
     onGiveUp: (error) => {
-      report('link_gave_up', isRefusal(error) ? 'started' : 'timeout');
+      report('link_gave_up', isRefusal(error) ? joinFailReason(error) : 'timeout');
       plan.onGiveUp(error);
     },
   });

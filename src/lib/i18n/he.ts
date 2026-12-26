@@ -93,7 +93,8 @@ export const he: LanguagePack = {
     'lobby.joined.many': '{n} הצטרפו',
     'lobby.joined.other': '{n} הצטרפו',
     'lobby.opening': 'פותחים חדר…',
-    'lobby.away': 'לא מחוברים כרגע: {names}. אפשר להתחיל — המקום שלהם שמור!',
+    'lobby.away': 'לא מחוברים כרגע: {names}. אפשר להתחיל\u00a0— המקום שלהם שמור!',
+    'player.away': 'אין חיבור',
     'setup.mode': 'איך רוצים לשחק?',
     'setup.mode.classic': 'כל הקטגוריות, אות אחת',
     'setup.mode.classic.hint': 'הדרך הרגילה — למלא כל קטגוריה!',
@@ -234,6 +235,7 @@ export const he: LanguagePack = {
     'join.error.hostLeft': 'המשחק הסתיים.',
     'join.error.disconnected': 'החיבור נותק! לחצו על "לנסות שוב" כדי לחזור למשחק.',
     'join.error.started': 'המשחק הזה כבר התחיל. רק מי ששיחק בו יכול לחזור, עם אותו שם.',
+    'join.error.full': 'החדר הזה מלא!',
     'join.error.codeLetters':
       'קוד החדר כתוב באותיות באנגלית, למשל ABCD — החליפו את המקלדת לאנגלית.',
     'join.error.codeLength': 'בקוד החדר יש 4 אותיות — בדקו במסך הגדול!',
@@ -244,7 +246,7 @@ export const he: LanguagePack = {
 
     'setup.voting': 'הצבעה על מילים',
     'setup.voting.devices': 'הצבעה בטלפונים',
-    'setup.voting.devices.hint': 'כולם לוחצים 👍 או 👎 — חצי או יותר אומרים כן והמילה נספרת',
+    'setup.voting.devices.hint': 'כולם לוחצים 👍 או 👎\u00a0— חצי או יותר אומרים כן והמילה נספרת',
     'setup.voting.host': 'מחליטים על המסך הגדול',
     'setup.voting.host.hint': 'מדברים על זה ולוחצים יחד',
     'review.vote.phones': 'הצביעו בטלפונים!',

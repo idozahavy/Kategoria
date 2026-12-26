@@ -34,6 +34,7 @@
   import LetterReveal from '../lib/ui/LetterReveal.svelte';
   import LetterTile from '../lib/ui/LetterTile.svelte';
   import Modal from '../lib/ui/Modal.svelte';
+  import PhoneOffIcon from '../lib/ui/PhoneOffIcon.svelte';
   import Select from '../lib/ui/Select.svelte';
   import Stepper from '../lib/ui/Stepper.svelte';
   import TextInput from '../lib/ui/TextInput.svelte';
@@ -59,7 +60,7 @@
       if (msg.type === 'answers') handleGuestAnswers(playerId, msg);
       else if (msg.type === 'draft') keepDraft(playerId, msg);
     });
-    connectedIds = room.connectedIds();
+    connectedIds = [...phoneStatus().connectedIds];
     const poll = setInterval(() => {
       const phones = phoneStatus();
       connectedIds = [...phones.connectedIds];
@@ -84,13 +85,17 @@
   const ROOM_POLL_MS = 1000;
   /** Players whose phone is connected right now (remote rounds). */
   let connectedIds = $state<string[]>([]);
+  /** A phone was connected at some point on this screen; not yet right after a reload. */
+  let hasSeenPhone = false;
 
   function phoneStatus(): PhoneStatus {
     const room = getActiveRoom();
+    const connected = room?.connectedIds() ?? [];
+    hasSeenPhone ||= connected.length > 0;
     return {
       playerIds: players.map((p) => p.id),
       submittedIds: round?.submittedIds ?? [],
-      connectedIds: room?.connectedIds() ?? [],
+      connectedIds: connected,
       presentIds: room?.presentIds() ?? [],
     };
   }
@@ -122,7 +127,7 @@
     if (stopTimer !== null) return;
     isStopping = true;
     getActiveRoom()?.broadcast({ type: 'stop', roundIndex });
-    let wait = startStopWait(Date.now());
+    let wait = startStopWait(Date.now(), hasSeenPhone);
     stopTimer = setInterval(() => {
       if (roundPhase !== 'entry') return;
       const check = checkStopWait(wait, phoneStatus(), Date.now());
@@ -656,7 +661,9 @@
             {@const isDone = submittedSet.has(p.id)}
             {@const isAway = !isDone && !connectedIds.includes(p.id)}
             <span class="wait-chip" class:done={isDone} class:away={isAway}>
-              {isDone ? '✔ ' : isAway ? '📴 ' : ''}{p.name}
+              {#if isAway}<PhoneOffIcon />{/if}
+              {isDone ? '✔ ' : ''}{p.name}
+              {#if isAway}<span class="visually-hidden">({$t('player.away')})</span>{/if}
             </span>
           {/each}
         </div>
@@ -925,6 +932,9 @@
     gap: var(--space-2);
   }
   .wait-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
     background: var(--color-surface);
     border: var(--border-width) solid var(--color-border);
     border-radius: var(--radius-pill);
@@ -938,11 +948,13 @@
     border-color: var(--color-success);
   }
   /* The phone went away: it no longer holds the round up. See-through with a
-     dashed edge, so it reads as "not here" next to the plain and done chips. */
+     dashed edge, so it reads as "not here" next to the plain and done chips.
+     Same look in the lobby (.roster-chip.away) and the vote (.ballot.away). */
   .wait-chip.away {
     background: transparent;
     border-color: var(--color-border-strong);
     border-style: dashed;
+    color: var(--color-muted);
   }
   .cat-header {
     display: flex;

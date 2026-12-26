@@ -5,6 +5,7 @@ import {
   getActiveRoom,
   type HostRoom,
   LOBBY_AWAY_MS,
+  MAX_LOBBY_SEATS,
   onActiveRoomStatus,
   PING_INTERVAL_MS,
   type RoomStatus,
@@ -236,6 +237,52 @@ describe('host room lobby', () => {
     vi.advanceTimersByTime(PING_INTERVAL_MS);
     expect(room.guests().map((g) => g.name)).toEqual(['Bo']);
     expect(bo.conn.sent).toContainEqual({ type: 'roster', names: ['Bo'] });
+  });
+
+  it('a full lobby gives a newcomer the seat of the phone that is away the longest', async () => {
+    const { room, peer } = await openRoom();
+    const phones = Array.from({ length: MAX_LOBBY_SEATS }, (_, i) =>
+      seatGuest(peer, `P${String(i)}`, { deviceId: `dev-${String(i)}` }),
+    );
+    phones[5]?.conn.emit('close');
+    vi.advanceTimersByTime(1000);
+    phones[2]?.conn.emit('close');
+
+    expect(seatGuest(peer, 'New', { deviceId: 'dev-new' }).playerId).not.toBe('');
+    const names = room.guests().map((g) => g.name);
+    expect(names).toHaveLength(MAX_LOBBY_SEATS);
+    expect(names).not.toContain('P5');
+    expect(names).toContain('P2');
+    expect(phones[0]?.conn.sent.at(-1)).toEqual({ type: 'roster', names });
+
+    // Full again, but a device with a seat still gets its own back.
+    const back = seatGuest(peer, 'P2', { deviceId: 'dev-2' });
+    expect(back.playerId).toBe(phones[2]?.playerId);
+    expect(room.guests()).toHaveLength(MAX_LOBBY_SEATS);
+  });
+
+  it('a lobby full of connected phones turns a newcomer away and keeps every seat', async () => {
+    const { room, peer } = await openRoom();
+    for (let i = 0; i < MAX_LOBBY_SEATS; i++) seatGuest(peer, `P${String(i)}`);
+    const before = room.guests();
+
+    const late = seatGuest(peer, 'Late');
+    expect(late.conn.sent).toEqual([{ type: 'busy', isFull: true }]);
+    expect(room.guests()).toEqual(before);
+    vi.advanceTimersByTime(1000);
+    expect(late.conn.closed).toBe(true);
+  });
+
+  it('joining and leaving over and over under new ids never piles up seats', async () => {
+    const { room, peer } = await openRoom();
+    const ida = seatGuest(peer, 'Ida', { deviceId: 'dev-ida' });
+    for (let i = 0; i < MAX_LOBBY_SEATS * 3; i++) {
+      seatGuest(peer, 'Spam', { deviceId: `spam-${String(i)}`, avatar: '🦋' }).conn.emit('close');
+      // The same name would reclaim the empty seat, so each seat gets its own.
+      seatGuest(peer, `Spam${String(i)}`, { deviceId: `other-${String(i)}` }).conn.emit('close');
+    }
+    expect(room.guests()).toHaveLength(MAX_LOBBY_SEATS);
+    expect(room.guests()[0]?.playerId).toBe(ida.playerId);
   });
 
   it('starting the game keeps an away phone as a player, for good', async () => {

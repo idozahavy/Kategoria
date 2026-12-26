@@ -59,7 +59,7 @@ Without the secrets — and in local dev, where the endpoint doesn't exist — t
 
 ## Analytics (Umami Cloud)
 
-Anonymous, cookie-free counts of visitors, screens and games played — no consent banner needed. Every screen is reported as a page view (`/`, `/round`, `/review`, …) and the app sends game events: `game_start` (players, bots, language, mode, remote, rounds, endless, timer — `0` means endless / no timer), `round_end` (round), `game_finish` (roundsPlayed, players, remote) and `game_resume` (remote). Never names, words, room codes or ids. The tracker only loads in production builds that carry a website id, so `npm run dev` and CI never count. One-time setup:
+Anonymous, cookie-free counts of visitors, screens and games played — no consent banner needed. Every screen is reported as a page view (`/`, `/round`, `/review`, …) and the app sends game events: `game_start` (players, bots, language, mode, remote, rounds, endless, timer — `0` means endless / no timer), `round_end` (round; when the round is scored), `game_finish` (roundsPlayed, players, remote; once per game, when its final scores first show) and `game_resume` (remote). A rematch sends its own `game_start`. Never names, words, room codes or ids. The tracker only loads in production builds that carry a website id, so `npm run dev` and CI never count. One-time setup:
 
 1. Sign up at https://cloud.umami.is (free Hobby plan: 100k events/month, 3 websites, 6 months of history).
 2. **Settings → Websites → Add website**: name `Kategoria`, domain `kategoria.pages.dev`. Copy the **Website ID**.
@@ -70,13 +70,15 @@ The Umami dashboard → **Visitors** is the unique-users number; **Events** show
 
 Phones-join health is tracked too (`ms` = how long it took, `turn` = relay credentials were available):
 
-| Event                              | Data                                                    | What it tells you                                                             |
-| ---------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `room_create` / `room_create_fail` | ms, turn / + reason                                     | Can hosts open rooms?                                                         |
-| `room_join` / `room_join_fail`     | ms, turn / + reason (`not-found`, `started`, `network`) | Can phones get in? Many `network` with `turn: false` means the relay is down. |
-| `link_back`                        | ms, tries, phase                                        | A phone dropped and came back by itself.                                      |
-| `link_gave_up`                     | ms, tries, phase, reason (`timeout`, `started`, `left`) | A player was lost. This is the number to keep near zero.                      |
-| `room_back`                        | ms                                                      | The host dropped off the broker and returned.                                 |
+| Event                              | Data                                                            | What it tells you                                                             |
+| ---------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `room_create` / `room_create_fail` | ms, turn / + reason                                             | Can hosts open rooms?                                                         |
+| `room_join` / `room_join_fail`     | ms, turn / + reason (`not-found`, `started`, `full`, `network`) | Can phones get in? Many `network` with `turn: false` means the relay is down. |
+| `link_back`                        | ms, tries, phase                                                | A phone dropped and came back by itself.                                      |
+| `link_gave_up`                     | ms, tries, phase, reason (`timeout`, `started`, `full`, `left`) | A player was lost. This is the number to keep near zero.                      |
+| `room_back`                        | ms                                                              | The host dropped off the broker and returned.                                 |
+
+A reloaded phone getting back into its room sends `room_join` / `room_join_fail` with an extra `rejoin: true`; filter those out to count players. `link_gave_up` is not sent from the final scores, where a host closing the page is normal.
 
 Events raised while a phone is offline are held and sent when it is back online. If the page is closed first, they are lost.
 

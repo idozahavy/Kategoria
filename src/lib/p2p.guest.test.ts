@@ -79,6 +79,12 @@ describe('joinRoom handshake', () => {
     expect(peer.destroyed).toBe(true);
   });
 
+  it('a "busy" answer from a full lobby is told apart from a started game', async () => {
+    const { pending, conn } = await connect();
+    conn.emit('data', { type: 'busy', isFull: true });
+    await expect(pending).rejects.toThrow('full');
+  });
+
   it('a second tab of the same browser joins under its own variant of the device id', async () => {
     vi.resetModules();
     vi.stubGlobal('sessionStorage', {

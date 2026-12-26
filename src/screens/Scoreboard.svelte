@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { trackEvent, trackGameStart } from '../lib/analytics';
   import { loadGame, recordGameResult } from '../lib/db';
   import {
     addExtraRound,
@@ -70,6 +71,14 @@
   ): Promise<void> {
     const stored = await saved.catch(() => undefined);
     const recordedResults = stored?.recordedResults ?? own.recordedResults;
+    // One finish per game: a revived one was already reported the first time.
+    if (recordedResults === undefined && own.hasRecordedStats !== true) {
+      trackEvent('game_finish', {
+        roundsPlayed: ended.rounds.filter((r) => r.phase === 'done').length,
+        players: ended.players.length,
+        remote: ended.settings.isRemote === true,
+      });
+    }
     try {
       for (const change of statsChanges(ended, { ...own, recordedResults })) {
         const player = ended.players.find((p) => p.id === change.playerId);
@@ -209,6 +218,7 @@
     startNextRound(fresh);
     game.set(fresh);
     persistGame(fresh);
+    trackGameStart(fresh);
     screen.set('round');
   }
 

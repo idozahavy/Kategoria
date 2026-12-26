@@ -360,7 +360,7 @@
   },
 
   "phone-leave-confirm": {
-    "description": "A phone mid-round taps the back arrow: it asks before leaving (UI language {{lang}})",
+    "description": "A phone mid-round taps the back arrow: it asks before leaving (UI language {{lang}}; the host picks the same game language, which names the categories)",
     "vars": { "lang": "en" },
     "tabs": {
       "host": {
@@ -392,6 +392,9 @@
           "await __cap.waitFor(() => document.querySelectorAll('.roster-chip').length === 1, 20000);",
           "await __cap.click('Next'); await __cap.click('Classic'); await __cap.click('Next');",
           "await __cap.click('No timer');",
+          "document.querySelector('details.advanced').open = true; await __cap.sleep(200);",
+          "const sel = [...document.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === 'ru'));",
+          "sel.value = '{{lang}}'; sel.dispatchEvent(new Event('change', { bubbles: true })); await __cap.sleep(300);",
           "await __cap.clickSel('.btn.accent');"
         ]
       },
@@ -414,7 +417,7 @@
   },
 
   "away-chip": {
-    "description": "Remote round on the shared screen: Ida done, Cy typing, Bo's phone silent (marked away). Cy is a second tab of Ida's browser",
+    "description": "Remote round on the shared screen: Ida done, Cy typing, Bo's phone silent (marked away), then the vote on Ida's word with Bo still away. Cy is a second tab of Ida's browser",
     "tabs": {
       "host": {
         "url": "http://localhost:5180/",
@@ -466,14 +469,19 @@
       },
       {
         "tab": "ida",
-        "js": "await __cap.waitFor(() => document.querySelector('.cards input'), 20000); await __cap.click('Done');"
+        "js": "const first = await __cap.waitFor(() => document.querySelector('.cards input'), 20000); __cap.type(first, __cap.letter() + 'zzorb'); await __cap.sleep(300); await __cap.click('Done');"
       },
       {
         "tab": "host",
         "js": "await __cap.waitFor(() => document.querySelector('.wait-chip.away') && document.querySelector('.wait-chip.done'), 25000);"
+      },
+      { "shot": { "tab": "host", "name": "chips", "settle": 300 } },
+      {
+        "tab": "host",
+        "js": "await __cap.clickSel('.waiting-box ~ .btn.secondary'); await __cap.waitFor(() => document.querySelector('.ballot.away'), 40000);"
       }
     ],
-    "capture": [{ "tab": "host", "name": "chips", "settle": 300 }]
+    "capture": [{ "tab": "host", "name": "vote", "settle": 500 }]
   },
 
   "join-code-error": {

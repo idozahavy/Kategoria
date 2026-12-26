@@ -104,17 +104,21 @@ describe('joining', () => {
     ]);
   });
 
-  it('a reload that gets back in is no new join; one that fails is reported once', async () => {
+  it('marks a reload getting back in as a rejoin, whichever way it ends', async () => {
     startJoining(ignore, { isRejoin: true });
     await welcome();
-    expect(tracked).not.toHaveBeenCalled();
+    expect(tracked.mock.calls).toEqual([['room_join', { ms: 0, turn: false, rejoin: true }]]);
+    tracked.mockReset();
 
     startJoining({ ...ignore, connect: unreachable }, { isRejoin: true });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(tracked).not.toHaveBeenCalled(); // several attempts failed, but it goes on
     await vi.advanceTimersByTimeAsync(60_000);
     expect(tracked).toHaveBeenCalledTimes(1);
-    expect(tracked.mock.calls[0]?.[0]).toBe('room_join_fail');
+    expect(tracked).toHaveBeenCalledWith(
+      'room_join_fail',
+      expect.objectContaining({ reason: 'not-found', rejoin: true }),
+    );
   });
 
   it('a cancelled join reports nothing', async () => {
@@ -177,6 +181,13 @@ describe('an outage on the phone', () => {
       'link_gave_up',
       expect.objectContaining({ phase: 'entry', reason: 'timeout' }),
     ]);
+  });
+
+  it('is no loss on the final scores: the host closing the page after the game is normal', async () => {
+    startReconnecting({ ...ignore, connect: unreachable }, 'scores');
+    await vi.advanceTimersByTimeAsync(RECONNECT_BUDGET_MS + 60_000);
+    startReconnecting({ ...ignore, connect: unreachable }, 'scores').cancel(true);
+    expect(tracked).not.toHaveBeenCalled();
   });
 
   it("is one link_gave_up 'left' when the player leaves, and none after it is settled", async () => {

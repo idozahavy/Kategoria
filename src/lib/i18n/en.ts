@@ -70,7 +70,9 @@ export const en: LanguagePack = {
     'lobby.joined.many': '{n} joined',
     'lobby.joined.other': '{n} joined',
     'lobby.opening': 'Opening a room…',
-    'lobby.away': 'Not connected right now: {names}. You can start — their place is saved!',
+    // The no-break space (\u00a0) keeps a line from starting with the dash.
+    'lobby.away': 'Not connected right now: {names}. You can start\u00a0— their place is saved!',
+    'player.away': 'not connected',
     'setup.mode': 'How do you want to play?',
     'setup.mode.classic': 'All categories, one letter',
     'setup.mode.classic.hint': 'The usual way — fill every category!',
@@ -214,6 +216,7 @@ export const en: LanguagePack = {
     'join.error.disconnected': 'Lost the connection! Tap "Try again" to jump back in.',
     'join.error.started':
       'That game has already started. Only its players can come back in, with the same name.',
+    'join.error.full': 'This room is full!',
     'join.error.codeLetters': 'Room codes use only the letters A to Z, like ABCD.',
     'join.error.codeLength': 'Room codes have 4 letters — check the big screen!',
     'room.offline': "Room offline — reconnecting… Phones can't join right now.",
@@ -224,7 +227,7 @@ export const en: LanguagePack = {
 
     'setup.voting': 'Word votes',
     'setup.voting.devices': 'Vote on phones',
-    'setup.voting.devices.hint': 'Everyone taps 👍 or 👎 — half or more say yes and it counts',
+    'setup.voting.devices.hint': 'Everyone taps 👍 or 👎\u00a0— half or more say yes and it counts',
     'setup.voting.host': 'Decide on the big screen',
     'setup.voting.host.hint': 'Talk it over and tap together',
     'review.vote.phones': 'Vote on your phones!',

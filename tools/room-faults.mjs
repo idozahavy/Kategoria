@@ -266,6 +266,20 @@ class Tab {
     await sleep(800);
     await this.ev(`await __t.waitFor(() => document.querySelector('main'), 20000);`);
   }
+  /** Kill the page like the system does (nothing gets to say goodbye), then open it again. */
+  async crash() {
+    void this.send('Page.crash').catch(() => undefined); // never answered
+    await sleep(500);
+    // A script sent to the dead page would never be answered: wait for the new one.
+    const loaded = new Promise((resolve) => {
+      this.cdp.listeners.push((m) => {
+        if (m.sessionId === this.sessionId && m.method === 'Page.loadEventFired') resolve();
+      });
+    });
+    await this.send('Page.reload');
+    await loaded;
+    await this.ev(`await __t.waitFor(() => document.querySelector('main'), 20000);`);
+  }
   async ev(js, ms = 60000) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -405,6 +419,55 @@ async function playMixedRound(b, { host: hostUrl, phone: phoneUrl }) {
   await onReview(host);
   expect(/mixed/i.test(await host.text()), 'the word did not reach the host');
   await ida.ev(`await __t.waitFor(() => /Standings/.test(__t.text()), 20000);`);
+}
+
+/** The host goes away (`leave`) 2 s before a one-minute round runs out: do both phones' words count? */
+async function playHostGoneAtStop(b, log, leave) {
+  const host = await b.tab('host', { width: 1440 });
+  const code = await openRoom(host);
+  const ida = await b.tab('ida');
+  const bo = await b.tab('bo');
+  expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+  expect((await join(bo, code, 'Bo')).ok, 'Bo could not join');
+  await host.ev(`
+    await __t.waitFor(() => document.querySelectorAll('.roster-chip').length === 2, 25000);
+    await __t.click('Next'); await __t.click('Classic'); await __t.click('Next');
+    await __t.click('Fast'); await __t.clickSel('.btn.accent');`);
+  await inRound(ida);
+  await inRound(bo);
+  await typeFirst(ida, 'idaword');
+  await typeFirst(bo, 'boword');
+  await host.ev(
+    `await __t.waitFor(() => document.querySelector('.timer .label')?.textContent === '0:02', 90000);`,
+    95_000,
+  );
+  const t0 = Date.now();
+  const since = () => `${((Date.now() - t0) / 1000).toFixed(1)} s`;
+  for (const tab of [ida, bo]) await tab.ev(`window.__oldLinks = new Set(__dcs);`);
+  await leave(host);
+  const linked = (tab) =>
+    tab
+      .ev(
+        `await __t.waitFor(() => __dcs.some((dc) => !__oldLinks.has(dc) && dc.label !== '_PEERJSTEST' && dc.readyState === 'open'), 50000);`,
+      )
+      .then(() => log(`${tab.name}: linked again after ${since()}`));
+  await Promise.all([
+    linked(ida),
+    linked(bo),
+    host
+      .ev(`await __t.waitFor(() => /fit the category|Standings/.test(__t.text()), 55000);`)
+      .then(() => log(`the round closed after ${since()}`)),
+  ]);
+  // Made-up words go to a vote one by one; the results then list whatever arrived.
+  await host.ev(`
+    const t = Date.now();
+    while (!/Standings/.test(__t.text()) && Date.now() - t < 20000) {
+      __t.btn('Yes')?.click();
+      await __t.sleep(300);
+    }`);
+  const text = await host.text();
+  const lost = ['idaword', 'boword'].filter((word) => !new RegExp(word, 'i').test(text));
+  expect(lost.length === 0, `words lost: ${lost.join(', ')}`);
 }
 
 const SCENARIOS = {
@@ -910,6 +973,56 @@ const SCENARIOS = {
     },
   },
 
+  'host-reload-at-stop': {
+    about: 'The host reloads 2 s before the time is up: the words typed on both phones count',
+    run: (b, log) => playHostGoneAtStop(b, log, (host) => host.reload()),
+  },
+
+  'host-killed-at-stop': {
+    about:
+      "The host's page is killed 2 s before the time is up, and is opened again with no way to the broker for 16 s: the phones come back late, and their words still count",
+    run: (b, log) =>
+      playHostGoneAtStop(b, log, async (host) => {
+        await host.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `window.__blockBroker = true; setTimeout(() => (window.__blockBroker = false), 16000);`,
+        });
+        await host.crash();
+      }),
+  },
+
+  'own-game-after-room': {
+    about:
+      'A phone goes Back out of a room and plays its own game: a reload returns to that game, not to the room',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      const landsInOwnGame = async (when) => {
+        await ida.reload();
+        await inRound(ida);
+        await sleep(2000); // long enough for a rejoin to take over the screen
+        const isPlaying = await ida.ev(
+          `return !!document.querySelector('.cards input') && !document.querySelector('.join');`,
+        );
+        expect(isPlaying, `${when}, the reload went to the room`);
+      };
+      const joinAndGoBack = async () => {
+        expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+        await ida.ev(`history.back(); await __t.waitFor(() => __t.btn('New Game'));`);
+      };
+      await joinAndGoBack();
+      await ida.ev(`await __t.click('New Game'); await __t.click('Next'); await __t.click('Next');
+        await __t.click('No timer'); await __t.clickSel('.btn.accent');`);
+      await inRound(ida);
+      await landsInOwnGame('after starting a game');
+      await joinAndGoBack();
+      await ida.ev(`await __t.click('Resume'); await __t.clickSel('.save-card .btn');`);
+      await inRound(ida);
+      await landsInOwnGame('after continuing a game');
+      log('both reloads came back to the own game');
+    },
+  },
+
   'finish-while-away': {
     about: 'The host finishes the round while a phone is offline: its typed words still count',
     async run(b, log) {
@@ -971,7 +1084,7 @@ const SCENARIOS = {
 
   analytics: {
     about:
-      'Failed joins, drops and recoveries are reported once each, with no code or name in them (needs a production build with a website id)',
+      'Failed joins, drops, recoveries, rounds, games and rematches are reported once each, with no code or name in them (needs a production build with a website id)',
     needsBuild: true,
     async run(b, log) {
       const events = (tab) => tab.ev(`return window.__events ?? null;`);
@@ -991,7 +1104,11 @@ const SCENARIOS = {
         `room_join_fail: ${JSON.stringify(failed)}`,
       );
       expect((await join(ida, code, 'Idaname')).ok, 'Ida could not join');
-      await startUntimed(host, 1);
+      await host.ev(`
+        await __t.waitFor(() => document.querySelectorAll('.roster-chip').length === 1, 25000);
+        await __t.click('Next'); await __t.click('Classic'); await __t.click('Next');
+        await __t.click('No timer'); await __t.clickSel('[aria-label="Fewer rounds"]');
+        await __t.clickSel('.btn.accent');`);
       await inRound(ida);
       await ida.killLink();
       await ida.ev(`await __t.waitFor(() => /reconnecting/.test(__t.text()), 5000);`);
@@ -1007,7 +1124,51 @@ const SCENARIOS = {
         `link_back: ${JSON.stringify(back)}`,
       );
       expect(roomBack.length === 1, `room_back: ${JSON.stringify(roomBack)}`);
-      const all = [...(await events(ida)), ...(await events(host))];
+      const all = [...(await events(ida))];
+
+      // A reload starts a new page, and with it a new list of events.
+      await ida.reload();
+      await inRound(ida);
+      const rejoins = await named(ida, 'room_join');
+      expect(
+        rejoins.length === 1 && rejoins[0].data.rejoin === true,
+        `room_join after a reload: ${JSON.stringify(rejoins)}`,
+      );
+
+      // Two rounds, with a look at the scores in between, then a rematch.
+      const counts = async () =>
+        [
+          (await named(host, 'game_start')).length,
+          (await named(host, 'round_end')).length,
+          (await named(host, 'game_finish')).length,
+        ].join(',');
+      const playRound = async () => {
+        await pressDone(ida);
+        await host.ev(`await __t.click('See scores');`);
+        await sleep(500);
+      };
+      await playRound();
+      expect(
+        (await counts()) === '1,1,0',
+        `after round one: ${await counts()} (starts,ends,finishes)`,
+      );
+      await host.ev(`await __t.click('Next round');`);
+      await ida.ev(`await __t.waitFor(() => !/Standings/.test(__t.text()), 20000);`);
+      await inRound(ida);
+      await playRound();
+      expect(
+        (await counts()) === '1,2,1',
+        `after the game: ${await counts()} (starts,ends,finishes)`,
+      );
+      await host.ev(`await __t.click('Play again');`);
+      await inRound(ida);
+      const starts = await named(host, 'game_start');
+      expect(
+        starts.length === 2 && JSON.stringify(starts[0].data) === JSON.stringify(starts[1].data),
+        `game_start of a game and its rematch: ${JSON.stringify(starts)}`,
+      );
+
+      all.push(...(await events(ida)), ...(await events(host)));
       expect(
         !new RegExp(`${code}|${wrong}|Idaname`).test(JSON.stringify(all)),
         'a code or name leaked',

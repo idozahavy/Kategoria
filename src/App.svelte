@@ -127,7 +127,9 @@
     }
     history.pushState({ inApp: true }, '');
     const onPop = (): void => {
-      history.pushState({ inApp: true }, '');
+      // Without the search: the entry gone back to may be the scanned QR link,
+      // and a later reload would open that room again.
+      history.pushState({ inApp: true }, '', location.pathname);
       // Android's back gesture is one swipe away from ending everyone's game.
       if (getActiveRoom() !== null) {
         isLeaveConfirmOpen = true;

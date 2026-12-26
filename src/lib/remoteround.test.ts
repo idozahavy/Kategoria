@@ -9,6 +9,7 @@ import {
   type PhoneStatus,
   startStopWait,
   STOP_GRACE_MS,
+  STOP_HARD_MAX_MS,
   STOP_MAX_MS,
 } from './remoteround';
 import type { GameState, RoundState } from './types';
@@ -62,8 +63,8 @@ describe('checkStopWait', () => {
   const T0 = 1_000_000;
 
   /** Look every 250 ms as the round screen does; returns when the round closed. */
-  function closesAfter(statusAt: (ms: number) => PhoneStatus): number {
-    let wait = startStopWait(T0);
+  function closesAfter(statusAt: (ms: number) => PhoneStatus, hasSeenPhone = true): number {
+    let wait = startStopWait(T0, hasSeenPhone);
     for (let ms = 250; ms <= 60_000; ms += 250) {
       const check = checkStopWait(wait, statusAt(ms), T0 + ms);
       wait = check.wait;
@@ -91,6 +92,32 @@ describe('checkStopWait', () => {
     );
     expect(closedAt).toBeGreaterThanOrEqual(backAt + STOP_GRACE_MS - 250);
     expect(closedAt).toBeLessThan(STOP_MAX_MS);
+  });
+
+  it('after a host reload, the maximum runs from the first phone back', () => {
+    // Everyone is out until 20 s, when Ida returns and sends; the others never do.
+    const statusAt = (ms: number): PhoneStatus =>
+      ms < 20_000
+        ? phones({ connectedIds: [] })
+        : phones({ connectedIds: ['ida'], submittedIds: ['ida'] });
+    expect(closesAfter(statusAt, false)).toBe(20_000 + STOP_MAX_MS);
+    // Without a reload the drafts are here, so nothing changes.
+    expect(closesAfter(statusAt)).toBe(STOP_MAX_MS);
+  });
+
+  it('after a host reload, phones that all come back late still get the grace', () => {
+    const closedAt = closesAfter(
+      (ms) => phones({ connectedIds: ms < 25_000 ? [] : PLAYERS }),
+      false,
+    );
+    expect(closedAt).toBe(25_000 - 250 + STOP_GRACE_MS);
+  });
+
+  it('never waits past the hard maximum, whether no phone returns or one does very late', () => {
+    expect(closesAfter(() => phones({ connectedIds: [] }), false)).toBe(STOP_HARD_MAX_MS);
+    const lateOne = (ms: number): PhoneStatus =>
+      phones({ connectedIds: ms < 35_000 ? [] : ['ida'] });
+    expect(closesAfter(lateOne, false)).toBe(STOP_HARD_MAX_MS);
   });
 
   it('does not wait for a phone that is gone for good, or one that already sent', () => {

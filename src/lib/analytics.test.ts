@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AnalyticsEvent, UmamiData } from './analytics';
+import { createGame } from './game';
+import type { GameSettings } from './types';
 
 /**
  * Minimal DOM: `document.head.append(script)` hands the script to the test,
@@ -89,6 +91,40 @@ describe('initAnalytics', () => {
     expect(script?.src).toBe('https://cloud.umami.is/script.js');
     expect(script?.defer).toBe(true);
     expect(script?.dataset).toEqual({ websiteId: 'site-1', autoTrack: 'false' });
+  });
+});
+
+describe('trackGameStart', () => {
+  it('sends plain values only: no names, and 0 for endless and for no timer', async () => {
+    vi.stubEnv('VITE_UMAMI_WEBSITE_ID', 'id-1');
+    vi.stubEnv('DEV', false);
+    const { scripts } = stubDom();
+    const { initAnalytics, trackGameStart } = await loadAnalytics();
+    initAnalytics();
+    const calls = installUmami();
+    scripts[0]?.onload?.();
+    const settings: GameSettings = {
+      language: 'en',
+      mode: 'classic',
+      scoring: 'unique',
+      validation: 'bundled',
+      categories: [],
+      roundCount: 3,
+      timerSeconds: 60,
+      isRemote: true,
+      roomCode: 'ABCD',
+    };
+    const players = [
+      { id: 'p1', name: 'Ida', colorIndex: 1 },
+      { id: 'p2', name: 'Robo', colorIndex: 2, isBot: true },
+    ];
+    trackGameStart(createGame(settings, players));
+    trackGameStart(createGame({ ...settings, isEndless: true, timerSeconds: null }, players));
+    const data = { players: 2, bots: 1, language: 'en', mode: 'classic', remote: true };
+    expect(calls).toEqual([
+      { name: 'game_start', data: { ...data, rounds: 3, endless: false, timer: 60 } },
+      { name: 'game_start', data: { ...data, rounds: 0, endless: true, timer: 0 } },
+    ]);
   });
 });
 

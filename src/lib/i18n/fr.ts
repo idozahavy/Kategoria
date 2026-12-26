@@ -70,7 +70,9 @@ export const fr: LanguagePack = {
     'lobby.joined.many': '{n} connectés',
     'lobby.joined.other': '{n} connectés',
     'lobby.opening': 'Ouverture d’une salle…',
-    'lobby.away': 'Hors ligne pour l’instant : {names}. Tu peux lancer — leur place est gardée !',
+    'lobby.away':
+      'Hors ligne pour l’instant : {names}. Tu peux lancer\u00a0— leur place est gardée !',
+    'player.away': 'hors ligne',
     'setup.mode': 'Comment voulez-vous jouer ?',
     'setup.mode.classic': 'Toutes les catégories, une lettre',
     'setup.mode.classic.hint': 'La version classique — remplis chaque catégorie !',
@@ -216,6 +218,7 @@ export const fr: LanguagePack = {
     'join.error.disconnected': 'Connexion perdue ! Touche « Réessayer » pour revenir.',
     'join.error.started':
       'Cette partie a déjà commencé. Seuls ses joueurs peuvent revenir, avec le même nom.',
+    'join.error.full': 'Cette salle est pleine !',
     'join.error.codeLetters':
       'Les codes de salle n’utilisent que les lettres de A à Z, comme ABCD.',
     'join.error.codeLength': 'Les codes de salle ont 4 lettres — regarde le grand écran !',
@@ -228,7 +231,8 @@ export const fr: LanguagePack = {
 
     'setup.voting': 'Vote des mots',
     'setup.voting.devices': 'Voter sur les téléphones',
-    'setup.voting.devices.hint': 'Chacun touche 👍 ou 👎 — la moitié ou plus dit oui et ça compte',
+    'setup.voting.devices.hint':
+      'Chacun touche 👍 ou 👎\u00a0— la moitié ou plus dit oui et ça compte',
     'setup.voting.host': 'Décider sur le grand écran',
     'setup.voting.host.hint': 'On en discute et on touche ensemble',
     'review.vote.phones': 'Votez sur vos téléphones !',

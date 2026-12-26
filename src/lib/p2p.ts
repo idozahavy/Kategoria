@@ -77,7 +77,8 @@ export type GuestMessage =
 export type HostMessage =
   | { type: 'welcome'; playerId: string }
   | { type: 'roster'; names: string[] }
-  | { type: 'busy' }
+  /** No seat for this phone: the game is on, or (`isFull`) the lobby has no room left. */
+  | { type: 'busy'; isFull?: boolean }
   | {
       type: 'round';
       /** Tells a replayed round from the same index in the next game. Absent from old builds. */
@@ -143,9 +144,10 @@ export interface GuestInfo {
 
 /**
  * 'started': the room exists but is locked, and this phone has no seat in it.
+ * 'full': its lobby has no seat left.
  * 'aborted': the caller's signal ended the attempt.
  */
-type JoinFailure = 'not-found' | 'started' | 'network' | 'aborted';
+type JoinFailure = 'not-found' | 'started' | 'full' | 'network' | 'aborted';
 
 /** Peer-id namespace; the 4-letter code is the only part players type. */
 const PEER_PREFIX = 'kidcategories-v1-';
@@ -196,6 +198,13 @@ export const STALE_AFTER_MS = 12_000;
 export const ABSENT_AFTER_MS = 20_000;
 /** How long the lobby keeps the seat of a phone that dropped. */
 export const LOBBY_AWAY_MS = 5 * 60 * 1000;
+/**
+ * Lobby seats, away ones included: without a limit, one device that keeps
+ * joining under new ids could fill the host's memory with photo avatars.
+ */
+export const MAX_LOBBY_SEATS = 20;
+/** With the room findable and not one phone in it for this long, nobody is expected back. */
+export const ALL_GONE_AFTER_MS = 2 * 60 * 1000;
 /**
  * Abort reason for joinRoom's signal: this device still wants its seat (a
  * fresh attempt follows, or the player only left the screen), so the host
@@ -568,7 +577,8 @@ export interface HostRoom {
    * Players to wait for: connected, or away for less than ABSENT_AFTER_MS. The
    * away time doesn't run while no phone at all is connected (the host slept,
    * reloaded or lost its network), and starts over for everyone when the first
-   * phone is back and when the room is back on the broker.
+   * phone is back and when the room is back on the broker. A room that phones
+   * could reach for ALL_GONE_AFTER_MS without one coming waits for nobody.
    */
   presentIds(): string[];
   /** Lobby only: take a player whose phone is away off the list. */
@@ -748,8 +758,22 @@ function buildHostRoom(link: RoomLink): HostRoom {
   // A phone that blinks out gets ABSENT_AFTER_MS to come back before the game
   // goes on without it. When every phone is gone the trouble is the host's
   // (asleep, reloaded, offline), so nobody's time runs; it starts over once
-  // phones can reach the room again.
+  // phones can reach the room again. Only a room that stays empty although it
+  // is on the broker and its host awake (ALL_GONE_AFTER_MS) gives up on them.
   let awayClockAt = 0;
+  /** Epoch ms since when this page has been running without a break. */
+  let awakeSince = Date.now();
+  let lastAwakeAt = awakeSince;
+
+  /**
+   * A page that slept wakes with old clocks, and with a broker link it
+   * doesn't know is dead yet: the time it slept says nothing about the phones.
+   */
+  const noteAwake = (): void => {
+    const now = Date.now();
+    if (now - lastAwakeAt > STALE_AFTER_MS) awakeSince = now;
+    lastAwakeAt = now;
+  };
 
   /** Call before counting a phone as heard from: is it the first one back? */
   const restartAwayClockIfAlone = (): void => {
@@ -760,12 +784,21 @@ function buildHostRoom(link: RoomLink): HostRoom {
   const awaySince = (s: Seat): number =>
     s.conn === null ? s.droppedAt : s.lastSeenAt + STALE_AFTER_MS;
 
+  /** Nobody is connected: could the phones have come back all this time, and didn't? */
+  const isEveryoneGone = (): boolean => {
+    if (status !== 'online') return false;
+    const emptySince = Math.max(awayClockAt, awakeSince, ...[...seats.values()].map(awaySince));
+    return Date.now() - emptySince >= ALL_GONE_AFTER_MS;
+  };
+
   const presentIds = (): string[] => {
+    noteAwake();
     const isAnyoneHere = [...seats.values()].some(isConnected);
+    const isWaitingForAll = !isAnyoneHere && !isEveryoneGone();
     const isPresent = (s: Seat): boolean => {
       if (isConnected(s)) return true;
       if (s.hasLeft) return false;
-      return !isAnyoneHere || Date.now() - Math.max(awaySince(s), awayClockAt) < ABSENT_AFTER_MS;
+      return isWaitingForAll || Date.now() - Math.max(awaySince(s), awayClockAt) < ABSENT_AFTER_MS;
     };
     return [...seats.entries()].filter(([, s]) => isPresent(s)).map(([playerId]) => playerId);
   };
@@ -829,6 +862,20 @@ function buildHostRoom(link: RoomLink): HostRoom {
       const candidate = `${wanted} ${String(n)}`;
       if (!taken.has(candidate.toLocaleLowerCase())) return candidate;
     }
+  };
+
+  /**
+   * Is there a lobby seat for one more phone? In a full lobby the phone that
+   * has been away the longest gives up its seat; a connected one never does.
+   */
+  const makeRoomForOne = (): boolean => {
+    if (seats.size < MAX_LOBBY_SEATS) return true;
+    const [longestAway] = [...seats.entries()]
+      .filter(([, s]) => s.conn === null)
+      .sort(([, a], [, b]) => a.droppedAt - b.droppedAt);
+    if (!longestAway) return false;
+    seats.delete(longestAway[0]);
+    return true;
   };
 
   const onConnection = (conn: DataConnection): void => {
@@ -903,9 +950,10 @@ function buildHostRoom(link: RoomLink): HostRoom {
           reclaimSeat(playerId, seat);
           return;
         }
-        if (locked) {
-          // After lock, only a known player may come back.
-          void conn.send({ type: 'busy' } satisfies HostMessage);
+        // After lock only a known player may come back; a full lobby has no seat to give.
+        if (locked || !makeRoomForOne()) {
+          const refusal: HostMessage = locked ? { type: 'busy' } : { type: 'busy', isFull: true };
+          void conn.send(refusal);
           setTimeout(() => {
             conn.close();
           }, CLOSE_FLUSH_MS);
@@ -1125,6 +1173,7 @@ function buildHostRoom(link: RoomLink): HostRoom {
 
   // Heartbeat to every phone, so a phone can tell a host that went away from a quiet game.
   const pingTimer = setInterval(() => {
+    noteAwake();
     for (const s of seats.values()) if (s.conn) void s.conn.send({ type: 'ping' });
     dropLongAwaySeats();
     void refreshIce();
@@ -1224,8 +1273,8 @@ export interface GuestSession {
 }
 
 /**
- * Join a room by code; rejects with Error('not-found' | 'started' | 'network'
- * | 'aborted'). Aborting `signal` before the join is through tears the attempt
+ * Join a room by code; rejects with Error('not-found' | 'started' | 'full' |
+ * 'network' | 'aborted'). Aborting `signal` before the join is through tears the attempt
  * down so no late welcome can seat a player who left; a host that may already
  * have seated them is told 'bye', unless the abort reason is KEEP_SEAT.
  */
@@ -1375,7 +1424,7 @@ export async function joinRoom(
           return;
         }
         if (!settled && data.type === 'busy') {
-          fail('started');
+          fail(data.isFull === true ? 'full' : 'started');
           return;
         }
         messageCb?.(data);
