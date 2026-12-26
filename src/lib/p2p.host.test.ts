@@ -4,7 +4,9 @@ import {
   createRoom,
   getActiveRoom,
   type HostRoom,
+  LOBBY_AWAY_MS,
   onActiveRoomStatus,
+  PING_INTERVAL_MS,
   type RoomStatus,
   setActiveRoom,
 } from './p2p';
@@ -185,13 +187,90 @@ describe('host room lobby', () => {
     expect(received).toEqual([[playerId, answers]]);
   });
 
-  it('a guest who leaves the lobby is dropped and the others get the new roster', async () => {
+  it('a guest who taps Leave in the lobby is dropped and the others get the new roster', async () => {
     const { room, peer } = await openRoom();
     const ida = seatGuest(peer, 'Ida');
     const ido = seatGuest(peer, 'Ido');
-    ida.conn.emit('close');
+    ida.conn.emit('data', { type: 'bye' });
     expect(room.guests().map((g) => g.name)).toEqual(['Ido']);
     expect(ido.conn.sent.at(-1)).toEqual({ type: 'roster', names: ['Ido'] });
+    expect(ida.conn.closed).toBe(true);
+  });
+
+  it('a phone that drops in the lobby keeps its seat, marked away until it is back', async () => {
+    const { room, peer } = await openRoom();
+    const changes: (boolean | undefined)[] = [];
+    const ida = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    const ido = seatGuest(peer, 'Ido');
+    room.onGuestsChange((guests) => changes.push(guests[0]?.isAway));
+
+    ida.conn.emit('close');
+    expect(room.guests()).toEqual([
+      { playerId: ida.playerId, name: 'Ida', deviceId: 'dev-1', isAway: true },
+      { playerId: ido.playerId, name: 'Ido' },
+    ]);
+    expect(room.guests()[1]).not.toHaveProperty('isAway');
+
+    const back = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    expect(back.playerId).toBe(ida.playerId);
+    expect(room.guests()[0]).not.toHaveProperty('isAway');
+    expect(changes).toEqual([true, undefined]);
+  });
+
+  it('an away lobby seat goes after 5 minutes, or at once when the host takes it off', async () => {
+    const { room, peer } = await openRoom();
+    const ida = seatGuest(peer, 'Ida');
+    const ido = seatGuest(peer, 'Ido');
+    const bo = seatGuest(peer, 'Bo');
+    room.removeSeat(bo.playerId); // still connected: not the host's to remove
+    ida.conn.emit('close');
+    ido.conn.emit('close');
+    expect(room.guests().map((g) => g.name)).toEqual(['Ida', 'Ido', 'Bo']);
+
+    room.removeSeat(ido.playerId);
+    expect(room.guests().map((g) => g.name)).toEqual(['Ida', 'Bo']);
+    expect(bo.conn.sent.at(-1)).toEqual({ type: 'roster', names: ['Ida', 'Bo'] });
+
+    vi.advanceTimersByTime(LOBBY_AWAY_MS - PING_INTERVAL_MS);
+    expect(room.guests().map((g) => g.name)).toEqual(['Ida', 'Bo']);
+    vi.advanceTimersByTime(PING_INTERVAL_MS);
+    expect(room.guests().map((g) => g.name)).toEqual(['Bo']);
+    expect(bo.conn.sent).toContainEqual({ type: 'roster', names: ['Bo'] });
+  });
+
+  it('starting the game keeps an away phone as a player, for good', async () => {
+    const { room, peer } = await openRoom();
+    const ida = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    ida.conn.emit('close');
+    room.lock();
+    room.removeSeat(ida.playerId); // lobby only
+    vi.advanceTimersByTime(LOBBY_AWAY_MS * 2);
+    expect(room.guests()).toEqual([{ playerId: ida.playerId, name: 'Ida', deviceId: 'dev-1' }]);
+    expect(room.guests()[0]).not.toHaveProperty('isAway');
+    expect(seatGuest(peer, 'Ida', { deviceId: 'dev-1' }).playerId).toBe(ida.playerId);
+  });
+
+  it('an away lobby seat can be taken by name; a connected one cannot', async () => {
+    const { room, peer } = await openRoom();
+    const ida = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    expect(seatGuest(peer, 'ida', { deviceId: 'dev-2' }).playerId).not.toBe(ida.playerId);
+
+    ida.conn.emit('close');
+    const back = seatGuest(peer, 'IDA', { deviceId: 'dev-3' });
+    expect(back.playerId).toBe(ida.playerId);
+    // The seat now belongs to the device sitting in it: the old id can't bump it.
+    expect(room.guests()[0]).toMatchObject({ name: 'IDA', deviceId: 'dev-3' });
+    expect(seatGuest(peer, 'Ida', { deviceId: 'dev-1' }).playerId).not.toBe(ida.playerId);
+    expect(back.conn.closed).toBe(false);
+  });
+
+  it("a 'bye' from a connection that lost its seat to a newer one is ignored", async () => {
+    const { room, peer } = await openRoom();
+    const ida = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    const back = seatGuest(peer, 'Ida', { deviceId: 'dev-1' });
+    ida.conn.emit('data', { type: 'bye' });
+    expect(room.guests().map((g) => g.name)).toEqual(['Ida']);
+    expect(room.connectedIds()).toEqual([back.playerId]);
   });
 
   it('broadcast reaches every seated guest; sendTo reaches exactly one', async () => {
@@ -296,6 +375,8 @@ describe('active room singleton', () => {
       onGuestsChange: () => undefined,
       onGuestMessage: () => () => undefined,
       connectedIds: () => [],
+      presentIds: () => [],
+      removeSeat: () => undefined,
       lock: () => undefined,
       status: () => 'online',
       onStatusChange: () => undefined,
@@ -426,7 +507,7 @@ describe('staying on the broker', () => {
     const { room, peer } = await openRoom();
     const ida = seatGuest(peer, 'Ida');
     const bo = seatGuest(peer, 'Bo');
-    bo.conn.emit('close'); // left the lobby
+    bo.conn.emit('close'); // dropped out of the lobby
     vi.advanceTimersByTime(8000);
     expect(sentTypes(ida.conn).filter((t) => t === 'ping')).toHaveLength(2);
     expect(sentTypes(bo.conn)).not.toContain('ping');

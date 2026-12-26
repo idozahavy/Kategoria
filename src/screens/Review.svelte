@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
 
   import { trackEvent } from '../lib/analytics';
   import { categoryEmoji } from '../lib/categories';
@@ -33,10 +33,24 @@
   import TopBar from '../lib/ui/TopBar.svelte';
   import { checkWordWithin, hasWordFacts, learnWord, wordFact } from '../lib/validation';
   import { eligibleVoters, tallyVote, type VoteChoice } from '../lib/vote';
+  import { settleWord, undecidedWords } from '../lib/wordreview';
 
   $effect(() => {
     if (!$game) screen.set('home');
   });
+
+  let isGone = false;
+  onDestroy(() => {
+    isGone = true;
+  });
+
+  /**
+   * Checks after an await: the online lookups take seconds, and by then the
+   * host may be on another screen, or in another game this must not touch.
+   */
+  function isStillOn(g: GameState): boolean {
+    return !isGone && $game?.id === g.id && $game.currentRound === g.currentRound;
+  }
 
   /** How many of the best totals the standings card shows after a round. */
   const STANDINGS_LIMIT = 5;
@@ -71,12 +85,14 @@
   const ballotCount = $derived(Object.keys(ballots).length);
   /** Players whose phone is connected right now — refreshed while a vote is open. */
   let connectedVoters = $state<string[]>([]);
+  /** Those, plus phones gone so briefly that they should be back to vote. */
+  let presentVoters = $state<string[]>([]);
   /**
-   * Who the vote is asking: everyone connected, plus anyone who already voted —
+   * Who the vote is asking: everyone here, plus anyone who already voted —
    * except the word's own authors, who would always vote their word in.
    */
   const voterCount = $derived(
-    eligibleVoters(connectedVoters, ballots, currentVote?.owners ?? []).length,
+    eligibleVoters(presentVoters, ballots, currentVote?.owners ?? []).length,
   );
   /** Players who get a ballot on the current word (everyone but its authors). */
   const ballotPlayers = $derived(
@@ -123,25 +139,12 @@
     });
   }
 
-  /** One rejection settles the word for everyone who wrote it — a single save. */
-  function markInvalidAll(playerIds: string[], categoryId: string) {
-    updateGame((g) => {
-      const r = g.rounds[g.currentRound];
-      if (!r) return;
-      for (const entry of r.answers) {
-        if (entry.categoryId === categoryId && playerIds.includes(entry.playerId)) {
-          entry.status = 'invalid';
-        }
-      }
-    });
-  }
-
   onMount(async () => {
     const g = $game;
     if (!g) return;
     const r = g.rounds[g.currentRound];
     if (!r) return;
-    const pending = r.answers.filter((a) => a.status === 'pending' && a.word !== '');
+    const pending = undecidedWords(r);
     // Grouped by the same rule scoring uses (isSameWord: folded, with or
     // without a leading article), so words scored as one are voted on once.
     const votes: VoteItem[] = [];
@@ -160,6 +163,7 @@
         }),
       ),
     );
+    if (!isStillOn(g)) return;
     pending.forEach((a, i) => {
       const verdict = verdicts[i];
       if (verdict === 'invalid') {
@@ -185,6 +189,11 @@
   onMount(() => {
     const room = isRemote ? getActiveRoom() : null;
     if (!room) return;
+    // The round is closed: a phone that comes back now must not get its answer
+    // sheet again. The votes and the results take over from this.
+    if (round && round.phase !== 'done') {
+      room.broadcast({ type: 'closed', roundIndex: round.index });
+    }
     return room.onGuestMessage((playerId, msg) => {
       handleGuestVote(playerId, msg);
     });
@@ -199,17 +208,20 @@
     settleDeviceVote();
   }
 
-  function refreshConnected(): void {
-    connectedVoters = getActiveRoom()?.connectedIds() ?? [];
+  function refreshVoters(): void {
+    const room = getActiveRoom();
+    connectedVoters = room?.connectedIds() ?? [];
+    presentVoters = room?.presentIds() ?? [];
   }
 
   /**
    * Decide as soon as the ballots allow. The quorum is the players who are
-   * here to vote (connected, or already voted), so a phone that drops out
-   * stops holding the word up; with nobody left to ask, the host decides.
+   * here to vote (present, or already voted), so a phone that drops out for
+   * good stops holding the word up, while one that only reloads still gets its
+   * say; with nobody left to ask, the host decides.
    */
   function settleDeviceVote(): void {
-    refreshConnected();
+    refreshVoters();
     const outcome = tallyVote(ballots, voterCount);
     if (outcome !== 'open') castVote(outcome === 'accepted');
   }
@@ -224,7 +236,7 @@
     untrack(() => {
       voteId = id;
       ballots = {};
-      refreshConnected();
+      refreshVoters();
       const cat = categoryFor(a.categoryId);
       getActiveRoom()?.broadcast({
         type: 'vote',
@@ -252,6 +264,17 @@
       return;
     }
     currentVote = head;
+    voteShownAt = Date.now();
+  }
+
+  /** When the word on screen appeared: a tap meant for the one before can't decide it. */
+  let voteShownAt = 0;
+  const VOTE_ARM_MS = 500;
+
+  /** Yes or No tapped here (the phones' ballots go through settleDeviceVote). */
+  function onVoteTap(accept: boolean): void {
+    if (Date.now() - voteShownAt < VOTE_ARM_MS) return;
+    castVote(accept);
   }
 
   function castVote(accept: boolean) {
@@ -265,9 +288,12 @@
       // The group confirmed it's a real word for this category — remember it.
       const lang = $game?.settings.language;
       if (lang) void learnWord(lang, a.categoryId, a.word);
-    } else {
-      markInvalidAll(a.owners, a.categoryId);
     }
+    // Either way in the save, so a reload doesn't ask about this word again.
+    updateGame((g) => {
+      const r = g.rounds[g.currentRound];
+      if (r) settleWord(r, a.owners, a.categoryId, accept);
+    });
     voteQueue = voteQueue.slice(1);
     advanceVote();
   }
@@ -338,7 +364,7 @@
       .sort((a, b) => b.word.length - a.word.length)[0];
     if (!best) return;
     const text = await wordFact(best.word, g.settings.language, best.categoryId);
-    if (text !== null) fact = { word: best.word, text };
+    if (text !== null && isStillOn(g)) fact = { word: best.word, text };
   }
 
   function next() {
@@ -484,18 +510,19 @@
       <p class="vote-count">{voteCountText}</p>
       <p class="vote-or">{$t('review.vote.decideHere')}</p>
       <div class="modal-actions">
-        <Button variant="secondary" block onclick={() => castVote(true)}
+        <Button variant="secondary" block onclick={() => onVoteTap(true)}
           >{$t('review.vote.yes')}</Button
         >
-        <Button variant="ghost" block onclick={() => castVote(false)}>{$t('review.vote.no')}</Button
+        <Button variant="ghost" block onclick={() => onVoteTap(false)}
+          >{$t('review.vote.no')}</Button
         >
       </div>
     {:else}
       <div class="modal-actions">
-        <Button variant="primary" block onclick={() => castVote(true)}
+        <Button variant="primary" block onclick={() => onVoteTap(true)}
           >{$t('review.vote.yes')}</Button
         >
-        <Button variant="danger" block onclick={() => castVote(false)}
+        <Button variant="danger" block onclick={() => onVoteTap(false)}
           >{$t('review.vote.no')}</Button
         >
       </div>

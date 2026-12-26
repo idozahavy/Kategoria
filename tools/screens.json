@@ -226,6 +226,11 @@
       { "shot": { "tab": "ida", "name": "spinner", "settle": 300 } },
       {
         "tab": "ida",
+        "js": "await __cap.waitFor(() => /Still trying/.test(document.body.innerText), 40000);"
+      },
+      { "shot": { "tab": "ida", "name": "hint", "settle": 300 } },
+      {
+        "tab": "ida",
         "js": [
           "await __cap.clickSel('.reconnect-actions .btn');",
           "await __cap.waitFor(() => document.querySelector('.home'));",
@@ -292,6 +297,120 @@
       }
     ],
     "capture": [{ "tab": "host", "name": "modal" }]
+  },
+
+  "lobby-away": {
+    "description": "Host lobby with one phone here and one that dropped: the dimmed chip with its remove button, then the note above Start (last step)",
+    "vars": { "lang": "en" },
+    "tabs": {
+      "host": { "url": "http://localhost:5180/", "width": 1440 },
+      "ida": {
+        "url": "http://127.0.0.1:5180/",
+        "init": "(() => { const B = window.RTCPeerConnection; window.__channels = []; window.RTCPeerConnection = class extends B { createDataChannel(...a) { const c = super.createDataChannel(...a); window.__channels.push(c); return c; } }; const N = window.WebSocket; window.__ws = []; window.WebSocket = class extends N { constructor(u, ...a) { const b = String(u).includes('peerjs'); super(b && window.__blockBroker ? 'wss://127.0.0.1:9/blocked' : u, ...a); if (b) window.__ws.push(this); } }; })();"
+      },
+      "bo": { "url": "http://localhost:5180/" }
+    },
+    "steps": [
+      { "tab": "host", "js": "localStorage.setItem('categories-ui-language', '{{lang}}');" },
+      { "tab": "host", "reload": "http://localhost:5180/" },
+      {
+        "tab": "host",
+        "saveAs": "code",
+        "js": [
+          "await __cap.clickSel('.actions .btn.accent');",
+          "await __cap.clickSel('.mode-card:nth-child(2)');",
+          "return (await __cap.waitFor(() => document.querySelector('.room-code'), 20000)).textContent.trim();"
+        ]
+      },
+      { "tab": "ida", "reload": "http://127.0.0.1:5180/?join={{code}}" },
+      {
+        "tab": "ida",
+        "js": "__cap.type(document.querySelectorAll('.join input')[1], 'Grandma Rosalind'); await __cap.clickSel('.join .btn.accent'); await __cap.waitFor(() => document.querySelector('.roster'), 20000);"
+      },
+      { "tab": "bo", "reload": "http://localhost:5180/?join={{code}}" },
+      {
+        "tab": "bo",
+        "js": "__cap.type(document.querySelectorAll('.join input')[1], 'Bo'); await __cap.clickSel('.join .btn.accent'); await __cap.waitFor(() => document.querySelector('.roster'), 20000);"
+      },
+      {
+        "tab": "ida",
+        "js": "window.__blockBroker = true; for (const c of window.__channels) c.close(); window.__ws.forEach((w) => w.close());"
+      },
+      {
+        "tab": "host",
+        "js": "await __cap.waitFor(() => document.querySelector('.roster-chip.away'), 20000);"
+      },
+      { "shot": { "tab": "host", "name": "roster", "settle": 300 } },
+      {
+        "tab": "host",
+        "js": [
+          "const next = () => [...document.querySelectorAll('.wizard .btn')].at(-1).click();",
+          "next(); await __cap.sleep(400); next();",
+          "(await __cap.waitFor(() => document.querySelector('.away-note'), 5000)).scrollIntoView({ block: 'center' });"
+        ]
+      }
+    ],
+    "capture": [{ "tab": "host", "name": "start-note" }]
+  },
+  "lobby-away-he": {
+    "template": "lobby-away",
+    "description": "The away chip and the note above Start in Hebrew (RTL)",
+    "vars": { "lang": "he" },
+    "capture": [{ "tab": "host", "name": "start-note", "widths": [390, 1440] }]
+  },
+
+  "phone-leave-confirm": {
+    "description": "A phone mid-round taps the back arrow: it asks before leaving (UI language {{lang}})",
+    "vars": { "lang": "en" },
+    "tabs": {
+      "host": {
+        "url": "http://localhost:5180/",
+        "width": 1440,
+        "storage": { "categories-ui-language": "en" }
+      },
+      "ida": { "url": "http://127.0.0.1:5180/" }
+    },
+    "steps": [
+      { "tab": "ida", "js": "localStorage.setItem('categories-ui-language', '{{lang}}');" },
+      {
+        "tab": "host",
+        "saveAs": "code",
+        "js": [
+          "await __cap.click('New Game');",
+          "await __cap.clickSel('.mode-card:nth-child(2)');",
+          "return (await __cap.waitFor(() => document.querySelector('.room-code'), 20000)).textContent.trim();"
+        ]
+      },
+      { "tab": "ida", "reload": "http://127.0.0.1:5180/?join={{code}}" },
+      {
+        "tab": "ida",
+        "js": "__cap.type(document.querySelectorAll('.join input')[1], 'Ida'); await __cap.clickSel('.join .btn.accent'); await __cap.waitFor(() => document.querySelector('.roster'), 20000);"
+      },
+      {
+        "tab": "host",
+        "js": [
+          "await __cap.waitFor(() => document.querySelectorAll('.roster-chip').length === 1, 20000);",
+          "await __cap.click('Next'); await __cap.click('Classic'); await __cap.click('Next');",
+          "await __cap.click('No timer');",
+          "await __cap.clickSel('.btn.accent');"
+        ]
+      },
+      {
+        "tab": "ida",
+        "js": [
+          "await __cap.waitFor(() => document.querySelector('.cards input'), 20000);",
+          "await __cap.clickSel('.iconbtn');",
+          "await __cap.waitFor(() => document.querySelector('.modal .btn.danger'), 5000);"
+        ]
+      }
+    ],
+    "capture": [{ "tab": "ida", "name": "modal" }]
+  },
+  "phone-leave-confirm-he": {
+    "template": "phone-leave-confirm",
+    "description": "The phone's leave question in Hebrew (RTL)",
+    "vars": { "lang": "he" },
+    "capture": [{ "tab": "ida", "name": "modal", "widths": [390] }]
   },
 
   "away-chip": {

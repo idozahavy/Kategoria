@@ -5,14 +5,15 @@
 //
 //   node tools/room-faults.mjs                 all quick scenarios against the dev server (:5180)
 //   node tools/room-faults.mjs --only a,b      just these (see --list)
+//   node tools/room-faults.mjs --other URL     also mixes this build with the one at URL (say, the live site)
 //   node tools/room-faults.mjs --slow          also the ~2 min "host goes silent" scenario
 //   node tools/room-faults.mjs --base https://kategoria.pages.dev/   (the live site; enables the TURN relay check)
 //
 // Uses the public PeerJS broker (rooms are throwaway), blocks analytics, and
 // writes screenshots to qa/room-faults/. Exit code 1 when any scenario fails.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join as pathJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -23,11 +24,17 @@ const { values: args } = parseArgs({
     base: { type: 'string', default: 'http://localhost:5180/' },
     only: { type: 'string', default: '' },
     slow: { type: 'boolean', default: false },
-    jobs: { type: 'string', default: '3' },
+    // Each job is one browser with up to three tabs, mostly waiting on timers.
+    jobs: {
+      type: 'string',
+      default: String(Math.min(6, Math.max(1, Math.floor(availableParallelism() / 2)))),
+    },
+    other: { type: 'string', default: '' },
     list: { type: 'boolean', default: false },
   },
 });
 const BASE = args.base.endsWith('/') ? args.base : `${args.base}/`;
+const OTHER = args.other === '' || args.other.endsWith('/') ? args.other : `${args.other}/`;
 const IS_LOCAL_DEV = /localhost:5180|127\.0\.0\.1:5180/.test(BASE);
 const SHOTS = pathJoin(ROOT, 'qa', 'room-faults');
 const BROKER = 'wss://0.peerjs.com:443/peerjs?key=peerjs';
@@ -77,6 +84,7 @@ class Cdp {
 const pageInit = (o = {}) => `
 window.__ws = [];
 window.__pcs = [];
+window.__dcs = [];
 (() => {
   const NativeWs = window.WebSocket;
   // __blockBroker = true makes new broker sockets fail, like a network with no way out.
@@ -95,6 +103,8 @@ window.__pcs = [];
     if (filter) cfg.iceServers = (cfg.iceServers || []).map((s) => ({ ...s, urls: [].concat(s.urls).filter((u) => filter.test(u)) })).filter((s) => s.urls.length);
     const pc = new NativePc(cfg, ...rest);
     window.__pcs.push(pc);
+    const create = pc.createDataChannel.bind(pc);
+    pc.createDataChannel = (...a) => { const dc = create(...a); window.__dcs.push(dc); return dc; };
     return pc;
   }
   Pc.prototype = NativePc.prototype;
@@ -154,8 +164,14 @@ class Browser {
       { stdio: 'ignore' },
     );
     const portFile = pathJoin(this.profile, 'DevToolsActivePort');
-    for (let i = 0; i < 100 && !existsSync(portFile); i++) await sleep(100);
-    const [port, path] = readFileSync(portFile, 'utf8').split('\n');
+    // Several browsers start at once: on a busy machine one can take well over 10 s.
+    let address = [];
+    for (let i = 0; i < 450 && address.length < 2; i++) {
+      await sleep(100);
+      if (existsSync(portFile)) address = readFileSync(portFile, 'utf8').split('\n');
+    }
+    if (address.length < 2) throw new Error('the browser did not start within 45 s');
+    const [port, path] = address;
     this.ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
     await new Promise((resolve, reject) => {
       this.ws.addEventListener('open', resolve, { once: true });
@@ -193,7 +209,24 @@ class Browser {
     await tab.send('Page.enable');
     await tab.send('Runtime.enable');
     await tab.send('Network.enable');
-    await tab.send('Network.setBlockedURLs', { urls: ['*umami*', ...(opts.block ?? [])] });
+    // Test games never reach the dashboard: the tracker is blocked, or swapped for a recorder.
+    await tab.send('Network.setBlockedURLs', {
+      urls: [...(opts.recordEvents ? [] : ['*umami*']), ...(opts.block ?? [])],
+    });
+    if (opts.recordEvents) {
+      this.cdp.listeners.push((m) => {
+        if (m.sessionId !== sessionId || m.method !== 'Fetch.requestPaused') return;
+        void tab.send('Fetch.fulfillRequest', {
+          requestId: m.params.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }],
+          body: Buffer.from(
+            'window.__events = []; window.umami = { track: (name, data) => { if (typeof name === "string") window.__events.push({ name, data }); } };',
+          ).toString('base64'),
+        });
+      });
+      await tab.send('Fetch.enable', { patterns: [{ urlPattern: '*umami*' }] });
+    }
     await tab.send('Emulation.setFocusEmulationEnabled', { enabled: true });
     await tab.send('Page.addScriptToEvaluateOnNewDocument', { source: pageInit(opts) });
     await tab.send('Emulation.setDeviceMetricsOverride', {
@@ -271,6 +304,19 @@ class Tab {
       `const open = __ws.filter((w) => w.readyState === 1); open.forEach((w) => w.close()); return open.length;`,
     );
   }
+  /** Cut this phone's link to the host; both sides see the channel close. */
+  killLink() {
+    return this.ev(`__dcs.forEach((dc) => dc.close());`);
+  }
+  /** This phone's network is gone: the host sees the channel close, and the phone can't get back until goOnline. */
+  goOffline() {
+    return this.ev(
+      `window.__blockBroker = true; __dcs.forEach((dc) => dc.close()); __ws.forEach((w) => w.close());`,
+    );
+  }
+  goOnline() {
+    return this.ev(`window.__blockBroker = false;`);
+  }
   brokerOpen() {
     return this.ev(`return __ws.filter((w) => w.readyState === 1).length;`, 8000).catch(() => -1);
   }
@@ -293,8 +339,8 @@ async function openRoom(host) {
 }
 
 /** Fill the join form (code from the QR link unless `typed` is given) and press Join. */
-async function join(tab, code, name, { typed } = {}) {
-  await tab.go(typed === undefined ? `${BASE}?join=${code}` : BASE);
+async function join(tab, code, name, { typed, base = BASE } = {}) {
+  await tab.go(typed === undefined ? `${base}?join=${code}` : base);
   if (typed !== undefined) await tab.ev(`await __t.click('Join Game');`);
   await tab.ev(`
     const inputs = await __t.waitFor(() => document.querySelectorAll('.join input').length > 1 && document.querySelectorAll('.join input'));
@@ -341,6 +387,26 @@ function expect(cond, what) {
 // Scenarios
 // ---------------------------------------------------------------------------
 
+/** One round between two builds, with the phone's link cut once on the way. */
+async function playMixedRound(b, { host: hostUrl, phone: phoneUrl }) {
+  const host = await b.tab('host', { width: 1440, url: hostUrl });
+  const code = await openRoom(host);
+  const ida = await b.tab('ida', { url: phoneUrl });
+  expect((await join(ida, code, 'Ida', { base: phoneUrl })).ok, 'Ida could not join');
+  await startUntimed(host, 1);
+  await inRound(ida);
+  await typeFirst(ida, 'mixed');
+  await ida.killLink();
+  await ida.ev(`await __t.waitFor(() => /reconnecting/.test(__t.text()), 5000);`);
+  await inRound(ida);
+  const value = await ida.ev(`return document.querySelector('.cards input')?.value ?? '';`);
+  expect(value.endsWith('mixed'), `typed word lost: "${value}"`);
+  await host.ev(`await __t.click('Finish round now');`);
+  await onReview(host);
+  expect(/mixed/i.test(await host.text()), 'the word did not reach the host');
+  await ida.ev(`await __t.waitFor(() => /Standings/.test(__t.text()), 20000);`);
+}
+
 const SCENARIOS = {
   baseline: {
     about: 'Two phones play a round end to end: join, answer, vote, results on every screen',
@@ -357,7 +423,9 @@ const SCENARIOS = {
       await typeFirst(ida, 'zzorb');
       await pressDone(ida);
       await pressDone(bo);
-      await bo.ev(`await __t.waitFor(() => __t.btn('Yes'), 20000); await __t.click('Yes');`);
+      await bo.ev(
+        `await __t.waitFor(() => __t.btn('Yes'), 20000); await __t.sleep(600); await __t.click('Yes');`,
+      );
       await ida.ev(`await __t.waitFor(() => /Standings/.test(__t.text()), 30000);`);
       log('results reached both phones');
     },
@@ -561,7 +629,7 @@ const SCENARIOS = {
       log('silent phone marked away');
       const t0 = Date.now();
       await pressDone(ida);
-      await onReview(host, 5000);
+      await onReview(host, 30_000); // it may still come back for 20 s after it was marked away
       log(`round moved on ${Date.now() - t0} ms after the last connected phone finished`);
     },
   },
@@ -628,6 +696,323 @@ const SCENARIOS = {
       );
       expect(/Ana/.test(roster) && /Ben/.test(roster), `host roster: ${roster}`);
       log(`both seated: ${roster}`);
+    },
+  },
+
+  'leave-while-joining': {
+    about: 'A phone that taps Back while still connecting leaves no ghost player behind',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      await ida.go(`${BASE}?join=${code}`);
+      await ida.ev(`
+        const inputs = await __t.waitFor(() => document.querySelectorAll('.join input').length > 1 && document.querySelectorAll('.join input'));
+        __t.type(inputs[1], 'Ida');
+        document.querySelector('.join .btn.accent').click();
+        await __t.sleep(30);
+        document.querySelector('.iconbtn').click();`);
+      await sleep(10_000);
+      expect(!/Ida/.test(await host.text()), 'the phone that left is still listed in the lobby');
+      const seat = await ida.ev(`return sessionStorage.getItem('categories-guest');`);
+      expect(seat === null, `the phone still remembers the seat it left: ${seat}`);
+      // Joining again must give one steady seat, not two sessions fighting over it.
+      expect((await join(ida, code, 'Ida')).ok, 'the phone could not join again');
+      for (let i = 0; i < 4; i++) {
+        await sleep(1500);
+        expect(!/reconnecting/.test(await ida.text()), 'the phone is bouncing after rejoining');
+      }
+      const chips = await host.ev(`return document.querySelectorAll('.roster-chip').length;`);
+      expect(chips === 1, `the lobby lists ${chips} players instead of 1`);
+      log('no ghost player, no remembered seat, steady after joining again');
+    },
+  },
+
+  'leave-while-opening': {
+    about: 'A host that goes back while the room is still opening leaves no room running',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      await host.ev(`
+        await __t.click('New Game');
+        document.querySelector('.mode-card:nth-child(2)').click();
+        await __t.sleep(30);
+        document.querySelector('.iconbtn').click();`);
+      await sleep(8000);
+      expect((await host.brokerOpen()) === 0, 'a room nobody can see is still on the broker');
+      log('no hidden room');
+    },
+  },
+
+  'lobby-blip-at-start': {
+    about: 'A phone loses its link in the lobby just as the host starts: it still gets to play',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      const bo = await b.tab('bo');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      expect((await join(bo, code, 'Bo')).ok, 'Bo could not join');
+      await host.ev(
+        `await __t.waitFor(() => document.querySelectorAll('.roster-chip').length === 2, 25000);`,
+      );
+      await ida.goOffline();
+      await host.ev(
+        `await __t.waitFor(() => document.querySelectorAll('.roster-chip:not(.away)').length === 1, 20000);`,
+        25000,
+      );
+      await host.ev(`
+        await __t.click('Next'); await __t.click('Classic'); await __t.click('Next');
+        await __t.click('No timer'); await __t.clickSel('.btn.accent');`);
+      await inRound(bo);
+      await ida.goOnline();
+      await ida.ev(
+        `await __t.waitFor(() => document.querySelector('.cards input'), 45000);`,
+        50000,
+      );
+      log('the phone that blinked out is in the round');
+    },
+  },
+
+  'vote-lost-in-drop': {
+    about: 'A vote sent into a dying link reaches the host once the phone is back',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      const bo = await b.tab('bo');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      expect((await join(bo, code, 'Bo')).ok, 'Bo could not join');
+      await startUntimed(host, 2);
+      await inRound(ida);
+      await inRound(bo);
+      await typeFirst(ida, 'zzorb');
+      await pressDone(ida);
+      await pressDone(bo);
+      await bo.ev(`
+        await __t.waitFor(() => __t.btn('Yes'), 20000); await __t.sleep(600);
+        const send = RTCDataChannel.prototype.send;
+        RTCDataChannel.prototype.send = function () {};
+        await __t.click('Yes');
+        RTCDataChannel.prototype.send = send;`);
+      await bo.killLink();
+      await ida.ev(`await __t.waitFor(() => /Standings/.test(__t.text()), 45000);`, 50000);
+      log('the vote arrived after the reconnect');
+    },
+  },
+
+  'rematch-after-drop': {
+    about: 'A phone that dropped on the final scores is back for "Play again"',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      await host.ev(`
+        await __t.waitFor(() => document.querySelectorAll('.roster-chip').length === 1, 25000);
+        await __t.click('Next'); await __t.click('Classic'); await __t.click('Next');
+        await __t.click('No timer');
+        await __t.clickSel('[aria-label="Fewer rounds"]'); await __t.clickSel('[aria-label="Fewer rounds"]');
+        await __t.clickSel('.btn.accent');`);
+      await inRound(ida);
+      await pressDone(ida);
+      await host.ev(`await __t.waitFor(() => __t.btn('See scores'), 20000); await __t.click('See scores');
+        await __t.waitFor(() => __t.btn('Play again'), 10000);`);
+      await ida.ev(`await __t.waitFor(() => __t.btn('Share'), 10000);`);
+      await ida.killLink();
+      await sleep(6000);
+      expect(!!(await ida.ev(`return !!__t.btn('Share');`)), 'the phone lost its final scores');
+      await host.ev(`await __t.click('Play again');`);
+      await ida.ev(
+        `await __t.waitFor(() => document.querySelector('.cards input'), 40000);`,
+        45000,
+      );
+      log('the phone is in the rematch');
+    },
+  },
+
+  'long-outage': {
+    about:
+      'The host is unreachable for 45 s mid-round: the phone gets back in by itself with its words',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      await startUntimed(host, 1);
+      await inRound(ida);
+      await typeFirst(ida, 'kept');
+      await host.ev(`window.__blockBroker = true;`);
+      await host.dropBroker();
+      await ida.killLink();
+      await sleep(45_000); // longer than the old retry budget of about 30 s
+      await ida.shot('long-outage-phone-390');
+      await host.ev(`window.__blockBroker = false;`);
+      await ida.ev(
+        `await __t.waitFor(() => document.querySelector('.cards input'), 50000);`,
+        55000,
+      );
+      const value = await ida.ev(`return document.querySelector('.cards input')?.value ?? '';`);
+      expect(value.endsWith('kept'), `typed word lost: "${value}"`);
+      log('the phone came back on its own with its words');
+    },
+  },
+
+  'last-typist-blinks': {
+    about: 'The only phone still typing loses its network for 4 s: the round waits for it',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      const bo = await b.tab('bo');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      expect((await join(bo, code, 'Bo')).ok, 'Bo could not join');
+      await startUntimed(host, 2);
+      await inRound(ida);
+      await inRound(bo);
+      await typeFirst(bo, 'kept');
+      await pressDone(ida);
+      await bo.goOffline();
+      await sleep(4000);
+      expect(/Waiting for/.test(await host.text()), 'the round ended while the phone was offline');
+      await bo.goOnline();
+      await inRound(bo);
+      const value = await bo.ev(`return document.querySelector('.cards input')?.value ?? '';`);
+      expect(value.endsWith('kept'), `typed word lost: "${value}"`);
+      await pressDone(bo);
+      await onReview(host);
+      log('the round waited; the phone came back and finished it');
+    },
+  },
+
+  'host-reload-waits': {
+    about: 'The host reloads with one phone done: the round waits for the other phone to come back',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      const bo = await b.tab('bo');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      expect((await join(bo, code, 'Bo')).ok, 'Bo could not join');
+      await startUntimed(host, 2);
+      await inRound(ida);
+      await inRound(bo);
+      await typeFirst(bo, 'kept');
+      await pressDone(ida);
+      await sleep(500);
+      await host.reload();
+      await sleep(6000);
+      expect(/Waiting for/.test(await host.text()), 'the round ended before the phones were back');
+      await inRound(bo);
+      await pressDone(bo);
+      await onReview(host);
+      expect(/kept/i.test(await host.text()), 'the word typed before the reload is missing');
+      log('both phones came back and the round finished normally');
+    },
+  },
+
+  'finish-while-away': {
+    about: 'The host finishes the round while a phone is offline: its typed words still count',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      await startUntimed(host, 1);
+      await inRound(ida);
+      await typeFirst(ida, 'offline');
+      await sleep(3000);
+      await ida.goOffline();
+      await sleep(1000);
+      await host.ev(`await __t.click('Finish round now');`);
+      await onReview(host, 25000);
+      expect(/offline/i.test(await host.text()), 'the word typed before the drop is missing');
+      log('the offline phone kept its word');
+    },
+  },
+
+  'lobby-host-reload': {
+    about: 'The host page reloads while showing the code: the same code keeps working',
+    async run(b, log) {
+      const host = await b.tab('host', { width: 1440 });
+      const code = await openRoom(host);
+      const ida = await b.tab('ida');
+      expect((await join(ida, code, 'Ida')).ok, 'Ida could not join');
+      await host.reload();
+      const again = await host.ev(
+        `return (await __t.waitFor(() => document.querySelector('.room-code'), 20000)).textContent.trim();`,
+      );
+      expect(again === code, `the code changed from ${code} to ${again}`);
+      const bo = await b.tab('bo');
+      expect((await join(bo, code, 'Bo')).ok, 'a new phone could not join after the reload');
+      await startUntimed(host, 2);
+      await inRound(ida);
+      await inRound(bo);
+      log('same code, both phones in the round');
+    },
+  },
+
+  'mixed-old-phone': {
+    about: 'A phone still on the other build plays a round with this host (needs --other)',
+    needsOther: true,
+    async run(b, log) {
+      await playMixedRound(b, { host: BASE, phone: OTHER });
+      log('the other build played and reconnected against this host');
+    },
+  },
+
+  'mixed-old-host': {
+    about: 'A phone on this build plays a round with a host on the other build (needs --other)',
+    needsOther: true,
+    async run(b, log) {
+      await playMixedRound(b, { host: OTHER, phone: BASE });
+      log('this build played and reconnected against the other host');
+    },
+  },
+
+  analytics: {
+    about:
+      'Failed joins, drops and recoveries are reported once each, with no code or name in them (needs a production build with a website id)',
+    needsBuild: true,
+    async run(b, log) {
+      const events = (tab) => tab.ev(`return window.__events ?? null;`);
+      const named = async (tab, name) => (await events(tab)).filter((e) => e.name === name);
+      const host = await b.tab('host', { width: 1440, recordEvents: true });
+      const code = await openRoom(host);
+      expect(
+        (await events(host)) !== null,
+        'the tracker did not load: build with VITE_UMAMI_WEBSITE_ID',
+      );
+      const ida = await b.tab('ida', { recordEvents: true });
+      const wrong = code === 'QQQQ' ? 'RRRR' : 'QQQQ';
+      expect(!(await join(ida, wrong, 'Idaname')).ok, 'joined a room that does not exist');
+      const failed = await named(ida, 'room_join_fail');
+      expect(
+        failed.length === 1 && failed[0].data.reason === 'not-found',
+        `room_join_fail: ${JSON.stringify(failed)}`,
+      );
+      expect((await join(ida, code, 'Idaname')).ok, 'Ida could not join');
+      await startUntimed(host, 1);
+      await inRound(ida);
+      await ida.killLink();
+      await ida.ev(`await __t.waitFor(() => /reconnecting/.test(__t.text()), 5000);`);
+      await inRound(ida);
+      await host.dropBroker();
+      await sleep(5000);
+      const joins = await named(ida, 'room_join');
+      const back = await named(ida, 'link_back');
+      const roomBack = await named(host, 'room_back');
+      expect(joins.length === 1, `room_join sent ${joins.length} times`);
+      expect(
+        back.length === 1 && back[0].data.phase === 'entry' && back[0].data.ms > 0,
+        `link_back: ${JSON.stringify(back)}`,
+      );
+      expect(roomBack.length === 1, `room_back: ${JSON.stringify(roomBack)}`);
+      const all = [...(await events(ida)), ...(await events(host))];
+      expect(
+        !new RegExp(`${code}|${wrong}|Idaname`).test(JSON.stringify(all)),
+        'a code or name leaked',
+      );
+      log(`events: ${all.map((e) => e.name).join(', ')}; back after ${back[0].data.ms} ms`);
     },
   },
 
@@ -709,6 +1094,12 @@ async function isUp(url) {
   }
 }
 
+/** Stops the dev server this run started; on Windows the shell's child outlives a plain kill. */
+function stopServer(child) {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f']);
+  else child.kill();
+}
+
 /** The dev server, attached if running, else started (and stopped at the end). */
 async function ensureServer() {
   if (await isUp(BASE)) return null;
@@ -718,7 +1109,7 @@ async function ensureServer() {
     if (await isUp(BASE)) return child;
     await sleep(500);
   }
-  child.kill();
+  stopServer(child);
   throw new Error(`dev server did not come up on ${BASE}`);
 }
 
@@ -749,6 +1140,10 @@ for (const name of requested) {
     console.log(`SKIP ${name} - no TURN at ${BASE}`);
     continue;
   }
+  if (s.needsOther && OTHER === '') {
+    if (named) console.log(`SKIP ${name} - needs --other URL`);
+    continue;
+  }
   if (s.needsBuild && !isBuild) {
     console.log(`SKIP ${name} - ${BASE} serves the dev build (try vite preview)`);
     continue;
@@ -762,9 +1157,9 @@ async function runOne(name) {
   const started = Date.now();
   const log = (msg) => lines.push(`     ${msg}`);
   const b = new Browser();
-  await b.start();
   let error = null;
   try {
+    await b.start();
     await Promise.race([
       SCENARIOS[name].run(b, log),
       new Promise((_, reject) =>
@@ -791,7 +1186,7 @@ const workers = Array.from({ length: jobs }, async () => {
   while (queue.length > 0) await runOne(queue.shift());
 });
 await Promise.all(workers);
-server?.kill();
+if (server) stopServer(server);
 const failed = results.filter((r) => !r.ok).length;
 console.log(
   `\n${results.length - failed}/${results.length} passed${failed ? '' : ''}; screenshots in qa/room-faults/`,

@@ -22,6 +22,7 @@ export const fr: LanguagePack = {
     'setup.playerName': 'Prénom',
     'setup.avatar': 'Image',
     'setup.avatar.upload': 'Téléverser une image',
+    'setup.avatar.unreadable': 'Impossible d’ouvrir cette image — essaies-en une autre !',
     'setup.wikidata': 'Vérification de catégorie en ligne',
     'setup.funFact': 'Anecdotes sur les mots',
     'setup.speedScoring': '⚡ Bonus de vitesse',
@@ -69,6 +70,7 @@ export const fr: LanguagePack = {
     'lobby.joined.many': '{n} connectés',
     'lobby.joined.other': '{n} connectés',
     'lobby.opening': 'Ouverture d’une salle…',
+    'lobby.away': 'Hors ligne pour l’instant : {names}. Tu peux lancer — leur place est gardée !',
     'setup.mode': 'Comment voulez-vous jouer ?',
     'setup.mode.classic': 'Toutes les catégories, une lettre',
     'setup.mode.classic.hint': 'La version classique — remplis chaque catégorie !',
@@ -196,6 +198,10 @@ export const fr: LanguagePack = {
     'join.go': 'Rejoindre !',
     'join.connecting': 'Connexion…',
     'join.reconnecting': 'Connexion perdue — reconnexion…',
+    'join.reconnecting.hint':
+      'On essaie toujours… Laisse le grand écran allumé et reste près du Wi-Fi.',
+    'join.leaveConfirm':
+      'Quitter la partie ? Les autres continuent sans toi. Tu peux revenir avec le code de salle.',
     'join.lobby': 'Tu es dedans ! En attente du lancement par l’hôte…',
     'join.waiting': 'Envoyé ! Regarde le grand écran 👀',
     'join.tryAgain': 'Réessayer',
@@ -218,6 +224,7 @@ export const fr: LanguagePack = {
     'room.leaveConfirm':
       'Quitter la partie ? Tous les téléphones seront déconnectés. Tu pourras la reprendre plus tard.',
     'room.leave': 'Quitter',
+    'save.failed': 'Impossible de sauvegarder sur cet appareil — garde cette page ouverte !',
 
     'setup.voting': 'Vote des mots',
     'setup.voting.devices': 'Voter sur les téléphones',

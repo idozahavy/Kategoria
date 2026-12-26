@@ -54,6 +54,27 @@ describe('isGuestMessage (untrusted P2P input)', () => {
     );
   });
 
+  it('bounds a draft like answers, and takes the game id on both only as a short string', () => {
+    for (const type of ['answers', 'draft']) {
+      const msg = { type, roundIndex: 0, answers: { animal: 'ant' } };
+      expect(isGuestMessage(msg)).toBe(true); // an old build sends no game id
+      expect(isGuestMessage({ ...msg, gameId: 'g-1' })).toBe(true);
+      expect(isGuestMessage({ ...msg, gameId: null })).toBe(true);
+      expect(isGuestMessage({ ...msg, gameId: 7 })).toBe(false);
+      expect(isGuestMessage({ ...msg, gameId: 'x'.repeat(65) })).toBe(false);
+      expect(isGuestMessage({ ...msg, roundIndex: null })).toBe(false);
+      expect(isGuestMessage({ ...msg, answers: { a: 'x'.repeat(41) } })).toBe(false);
+      expect(isGuestMessage({ ...msg, answers: { ['k'.repeat(65)]: 'ok' } })).toBe(false);
+      expect(isGuestMessage({ ...msg, answers: undefined })).toBe(false);
+      const many = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`c${String(i)}`, '']));
+      expect(isGuestMessage({ ...msg, answers: many })).toBe(false);
+    }
+  });
+
+  it("accepts the bare 'bye'", () => {
+    expect(isGuestMessage({ type: 'bye' })).toBe(true);
+  });
+
   it('accepts a well-formed ballot and rejects a bad one', () => {
     expect(isGuestMessage({ type: 'vote', voteId: 'v-1', choice: 'yes' })).toBe(true);
     expect(isGuestMessage({ type: 'vote', voteId: 'v-1', choice: 'no' })).toBe(true);

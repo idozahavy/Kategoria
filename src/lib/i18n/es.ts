@@ -22,6 +22,7 @@ export const es: LanguagePack = {
     'setup.playerName': 'Nombre',
     'setup.avatar': 'Imagen',
     'setup.avatar.upload': 'Subir una imagen',
+    'setup.avatar.unreadable': 'No se pudo abrir esa imagen — ¡prueba con otra!',
     'setup.wikidata': 'Comprobación de categoría en línea',
     'setup.funFact': 'Datos curiosos de palabras',
     'setup.speedScoring': '⚡ Bonus de velocidad',
@@ -69,6 +70,7 @@ export const es: LanguagePack = {
     'lobby.joined.many': '{n} dentro',
     'lobby.joined.other': '{n} dentro',
     'lobby.opening': 'Abriendo una sala…',
+    'lobby.away': 'Sin conexión ahora: {names}. Puedes empezar — ¡su sitio está guardado!',
     'setup.mode': '¿Cómo queréis jugar?',
     'setup.mode.classic': 'Todas las categorías, una letra',
     'setup.mode.classic.hint': 'Lo de siempre: ¡rellena todas las categorías!',
@@ -196,6 +198,10 @@ export const es: LanguagePack = {
     'join.go': '¡Unirse!',
     'join.connecting': 'Entrando…',
     'join.reconnecting': 'Se perdió la conexión: reconectando…',
+    'join.reconnecting.hint':
+      'Seguimos intentándolo… Deja encendida la pantalla grande y quédate cerca del wifi.',
+    'join.leaveConfirm':
+      '¿Salir del juego? Los demás siguen jugando sin ti. Puedes volver con el código de sala.',
     'join.lobby': '¡Ya estás dentro! Esperando a que el anfitrión empiece…',
     'join.waiting': '¡Enviado! Mira la pantalla grande 👀',
     'join.tryAgain': 'Intentar otra vez',
@@ -216,6 +222,7 @@ export const es: LanguagePack = {
     'room.leaveConfirm':
       '¿Salir de la partida? Todos los móviles se desconectarán. Puedes continuarla más tarde.',
     'room.leave': 'Salir',
+    'save.failed': 'No se pudo guardar en este dispositivo — ¡no cierres esta página!',
 
     'setup.voting': 'Votar palabras',
     'setup.voting.devices': 'Votar en los móviles',

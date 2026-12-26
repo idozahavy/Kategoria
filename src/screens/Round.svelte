@@ -1,14 +1,25 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
 
   import { BOT_THINK_MS, botAnswers } from '../lib/bot';
   import { categoryEmoji } from '../lib/categories';
   import { matchesLetter, setAnswer, TIMER_OPTIONS } from '../lib/game';
   import { categoryName, getPack, t } from '../lib/i18n';
   import { getActiveRoom, type GuestMessage, setActiveRoom } from '../lib/p2p';
+  import {
+    applyDrafts,
+    checkStopWait,
+    isEveryoneHereDone,
+    isForCurrentRound,
+    type PhoneStatus,
+    startStopWait,
+    STOP_GRACE_MS,
+  } from '../lib/remoteround';
   import { playDing, playTick, vibrate } from '../lib/sound';
   import { game, screen, updateGame } from '../lib/stores';
   import { TIME_UP_BUZZ, timerBuzz } from '../lib/timer';
+  import { changeTimer, markPutAside } from '../lib/turnclock';
   import type {
     GameState,
     PlayerDef,
@@ -45,12 +56,14 @@
     const room = isRemote ? getActiveRoom() : null;
     if (!room) return;
     const unsubscribe = room.onGuestMessage((playerId, msg) => {
-      handleGuestAnswers(playerId, msg);
+      if (msg.type === 'answers') handleGuestAnswers(playerId, msg);
+      else if (msg.type === 'draft') keepDraft(playerId, msg);
     });
     connectedIds = room.connectedIds();
     const poll = setInterval(() => {
-      connectedIds = room.connectedIds();
-      finishIfOnlyAbsentLeft();
+      const phones = phoneStatus();
+      connectedIds = [...phones.connectedIds];
+      if (roundPhase === 'entry' && isEveryoneHereDone(phones)) forceReview();
     }, ROOM_POLL_MS);
     return () => {
       unsubscribe();
@@ -58,40 +71,64 @@
     };
   });
 
+  // Nothing scheduled here may outlive the screen: a round left while it was
+  // ending would pull the host out of Home into the review.
+  onDestroy(() => {
+    cancelTimeUp();
+    if (stopTimer !== null) clearInterval(stopTimer);
+    const left = get(game);
+    if (left) void markPutAside(left);
+  });
+
   /** How often the shared screen re-checks which phones are still connected. */
   const ROOM_POLL_MS = 1000;
   /** Players whose phone is connected right now (remote rounds). */
   let connectedIds = $state<string[]>([]);
 
-  /**
-   * Everyone whose phone is still connected has sent their words: a phone that
-   * went away (locked, out of battery, closed) no longer holds up the round.
-   */
-  function finishIfOnlyAbsentLeft(): void {
-    const r = round;
-    if (!r || r.phase !== 'entry') return;
-    const submitted = new Set(r.submittedIds ?? []);
-    if (submitted.size === 0) return;
-    if (players.every((p) => submitted.has(p.id) || !connectedIds.includes(p.id))) forceReview();
+  function phoneStatus(): PhoneStatus {
+    const room = getActiveRoom();
+    return {
+      playerIds: players.map((p) => p.id),
+      submittedIds: round?.submittedIds ?? [],
+      connectedIds: room?.connectedIds() ?? [],
+      presentIds: room?.presentIds() ?? [],
+    };
   }
 
-  /** How long a remote round waits for the phones' last words once it is ending. */
-  const STOP_GRACE_MS = 3000;
+  /**
+   * What each phone last reported typing, for players whose own words never
+   * arrive. In memory only: updateGame would clone and save the whole game
+   * every couple of seconds per phone.
+   */
+  const drafts = new Map<string, Record<string, string>>();
+
+  function keepDraft(playerId: string, msg: Extract<GuestMessage, { type: 'draft' }>): void {
+    if (!$game || !isForCurrentRound(msg, $game) || submittedSet.has(playerId)) return;
+    drafts.set(playerId, msg.answers);
+  }
+
+  /** How often a round that is ending looks whether the missing words are in. */
+  const STOP_POLL_MS = 250;
+  let stopTimer: ReturnType<typeof setInterval> | null = null;
   let isStopping = $state(false);
 
   /**
    * End a remote round without losing words: every phone sends what it typed
-   * so far, and the review starts once those are in (or after the grace).
+   * so far, and the review starts once those are in (handleGuestAnswers), or
+   * after the grace, which is longer while a phone is reconnecting.
    */
   function stopRemoteRound(): void {
-    if (isStopping) return;
+    // Not `isStopping`: the countdown effect calls this and must not track it.
+    if (stopTimer !== null) return;
     isStopping = true;
-    const idx = roundIndex;
-    getActiveRoom()?.broadcast({ type: 'stop', roundIndex: idx });
-    setTimeout(() => {
-      isStopping = false;
-      if (roundIndex === idx && roundPhase === 'entry') forceReview();
-    }, STOP_GRACE_MS);
+    getActiveRoom()?.broadcast({ type: 'stop', roundIndex });
+    let wait = startStopWait(Date.now());
+    stopTimer = setInterval(() => {
+      if (roundPhase !== 'entry') return;
+      const check = checkStopWait(wait, phoneStatus(), Date.now());
+      wait = check.wait;
+      if (check.isOver) forceReview();
+    }, STOP_POLL_MS);
   }
 
   const round = $derived($game ? $game.rounds[$game.currentRound] : null);
@@ -215,6 +252,40 @@
     });
   }
 
+  // Host: send each new round to the guests' devices exactly once. Declared
+  // before the countdown: after a reload past the end of the timer both run at
+  // once, and the phones must hear about the round before its 'stop'.
+  let lastBroadcastIndex = -1;
+  $effect(() => {
+    const g = $game;
+    const r = round;
+    if (!isRemote || !g || !r || r.phase !== 'entry' || r.index === lastBroadcastIndex) return;
+    // Held until the reveal on the shared screen ends, so every phone's clock
+    // starts with the host's.
+    if (r.turnStartedAt === undefined) return;
+    lastBroadcastIndex = r.index;
+    getActiveRoom()?.broadcast({
+      type: 'round',
+      // Round one of a rematch looks just like round one of the last game.
+      gameId: g.id,
+      roundIndex: r.index,
+      // 0 = endless; guests render it as ∞.
+      roundCount: g.settings.isEndless ? 0 : g.settings.roundCount,
+      letter: r.letter,
+      // A host reload rebroadcasts mid-round — send what's left, not the full timer.
+      seconds: remainingSeconds(g, r),
+      totalSeconds: g.settings.timerSeconds,
+      categories: r.categoryIds.map((catId) => {
+        const cat = categoryFor(catId);
+        return {
+          id: catId,
+          label: cat ? $categoryName(cat) : catId,
+          emoji: categoryEmoji(cat ?? catId),
+        };
+      }),
+    });
+  });
+
   // Per-turn countdown; paused while the handoff panel is covering the screen.
   // Wall-clock based (not a decrement) so throttled tabs and reloads stay honest.
   $effect(() => {
@@ -243,36 +314,6 @@
     return () => clearInterval(id);
   });
 
-  // Host: send each new round to the guests' devices exactly once.
-  let lastBroadcastIndex = -1;
-  $effect(() => {
-    const g = $game;
-    const r = round;
-    if (!isRemote || !g || !r || r.phase !== 'entry' || r.index === lastBroadcastIndex) return;
-    // Held until the reveal on the shared screen ends, so every phone's clock
-    // starts with the host's.
-    if (r.turnStartedAt === undefined) return;
-    lastBroadcastIndex = r.index;
-    getActiveRoom()?.broadcast({
-      type: 'round',
-      roundIndex: r.index,
-      // 0 = endless; guests render it as ∞.
-      roundCount: g.settings.isEndless ? 0 : g.settings.roundCount,
-      letter: r.letter,
-      // A host reload rebroadcasts mid-round — send what's left, not the full timer.
-      seconds: remainingSeconds(g, r),
-      totalSeconds: g.settings.timerSeconds,
-      categories: r.categoryIds.map((catId) => {
-        const cat = categoryFor(catId);
-        return {
-          id: catId,
-          label: cat ? $categoryName(cat) : catId,
-          emoji: categoryEmoji(cat ?? catId),
-        };
-      }),
-    });
-  });
-
   function remainingSeconds(g: GameState, r: RoundState): number | null {
     const total = g.settings.timerSeconds;
     if (total === null) return null;
@@ -280,12 +321,15 @@
     return Math.max(total - Math.floor((Date.now() - r.turnStartedAt) / 1000), 0);
   }
 
-  function handleGuestAnswers(playerId: string, msg: GuestMessage): void {
-    if (msg.type !== 'answers') return;
+  function handleGuestAnswers(
+    playerId: string,
+    msg: Extract<GuestMessage, { type: 'answers' }>,
+  ): void {
+    if (!$game || !isForCurrentRound(msg, $game)) return;
     let allIn = false;
     updateGame((g) => {
       const r = g.rounds[g.currentRound];
-      if (!r || r.phase !== 'entry' || r.index !== msg.roundIndex) return;
+      if (!r) return;
       for (const catId of r.categoryIds) {
         const word = msg.answers[catId];
         if (word !== undefined && word.trim() !== '') setAnswer(r, playerId, catId, word);
@@ -327,10 +371,13 @@
     }
   }
 
+  /** Close a remote round as it stands, with the drafts of whoever never sent. */
   function forceReview(): void {
     updateGame((g) => {
       const r = g.rounds[g.currentRound];
-      if (r && r.phase === 'entry') r.phase = 'review';
+      if (r?.phase !== 'entry') return;
+      applyDrafts(r, drafts);
+      r.phase = 'review';
     });
     screen.set('review');
   }
@@ -341,6 +388,9 @@
 
   /** Commit one player's words, then hand the device on or move to review. */
   function commitTurn(pid: string, words: Record<string, string | undefined>): void {
+    // The turn is over: nothing that belongs to it may reach the next player.
+    cancelTimeUp();
+    showSettings = false;
     let movedToReview = false;
     updateGame((g) => {
       const r = g.rounds[g.currentRound];
@@ -400,6 +450,8 @@
   function onAnswerKeydown(e: KeyboardEvent, index: number): void {
     if (e.key !== 'Enter') return;
     e.preventDefault();
+    // Held down, the key repeats: it would run through every input and submit.
+    if (e.repeat) return;
     if (index >= (round?.categoryIds.length ?? 0) - 1) {
       submitTurn();
       return;
@@ -433,30 +485,40 @@
     };
   });
 
+  /** How long "Time's up!" shows before a pass-and-play turn is locked in. */
+  const TIME_UP_SHOWN_MS = 1200;
+  let timeUpTimer: ReturnType<typeof setTimeout> | null = null;
+
   function handleTimeUp() {
-    const idx = roundIndex;
+    if (timeUpTimer !== null) return;
     showTimeUp = true;
     vibrate(TIME_UP_BUZZ);
-    // A phone whose clock runs behind sends its words now, not after the grace.
-    if (isRemote) getActiveRoom()?.broadcast({ type: 'stop', roundIndex: idx });
-    // Remote: 3s grace so every guest's buzzer-beater auto-send can land
-    // (each phone's countdown starts slightly after the host's). The window
-    // ends early when the last guest submits — handleGuestAnswers moves the
-    // round to review itself, and the guard below turns this into a no-op.
-    setTimeout(
+    // The phones' countdowns start slightly after the host's: the grace lets
+    // every buzzer-beater land, and ends early once the last one is in.
+    if (isRemote) stopRemoteRound();
+    timeUpTimer = setTimeout(
       () => {
-        showTimeUp = false;
-        if (roundIndex !== idx || roundPhase !== 'entry') return;
-        if (isRemote) forceReview();
-        else submitTurn();
+        cancelTimeUp();
+        // A remote round may go on waiting for a phone that is reconnecting:
+        // the panel makes way for the list that says for whom.
+        if (!isRemote && roundPhase === 'entry') submitTurn();
       },
-      isRemote ? 3000 : 1200,
+      isRemote ? STOP_GRACE_MS : TIME_UP_SHOWN_MS,
     );
   }
 
+  function cancelTimeUp(): void {
+    if (timeUpTimer !== null) clearTimeout(timeUpTimer);
+    timeUpTimer = null;
+    showTimeUp = false;
+  }
+
   function setTimer(value: number | null): void {
+    if ($game?.settings.timerSeconds === value) return;
+    // The turn may have just run out under the old limit.
+    cancelTimeUp();
     updateGame((g) => {
-      g.settings.timerSeconds = value;
+      changeTimer(g, value, Date.now());
     });
   }
 

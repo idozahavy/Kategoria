@@ -86,6 +86,30 @@ describe('keepScreenOn', () => {
     expect(api.requests()).toBe(2); // nobody wants it any more
   });
 
+  it('lets go by itself after the limit, unless the holder asked again without one', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = stubWakeLock();
+      const { keepScreenOn } = await import('./wakelock');
+      keepScreenOn('guest', true, 180_000);
+      await settle();
+      vi.advanceTimersByTime(179_999);
+      expect(api.released()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(api.released()).toBe(1);
+
+      keepScreenOn('guest', true, 180_000);
+      await settle();
+      keepScreenOn('guest', true); // the rematch is on
+      vi.advanceTimersByTime(600_000);
+      expect(api.released()).toBe(1);
+      keepScreenOn('guest', false);
+      expect(api.released()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does nothing in a browser without the API', async () => {
     vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }));
     vi.stubGlobal('navigator', {});

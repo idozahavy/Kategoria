@@ -76,6 +76,75 @@ describe('TURN credentials for the peer', () => {
     expect(later.options).toEqual({ config: { iceServers }, token: ANY_TOKEN });
   });
 
+  /** A module of its own (nothing remembered), on a fully faked clock, with a room open. */
+  async function freshRoom(): Promise<{ peer: FakePeer; close: () => void }> {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const fresh = await import('./p2p');
+    const pending = fresh.createRoom();
+    await flush();
+    const peer = FakePeer.last();
+    peer.emit('open');
+    const room = await pending;
+    return {
+      peer,
+      close: () => {
+        room.close();
+      },
+    };
+  }
+
+  it('gives a room that stays open fresh credentials before the old ones expire', async () => {
+    let minted = 0;
+    const fetchMock = vi.fn(() => {
+      minted += 1;
+      return Promise.resolve(
+        Response.json({
+          iceServers: [{ urls: 'turn:relay.example', credential: `c${String(minted)}` }],
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { peer, close } = await freshRoom();
+    vi.advanceTimersByTime(80 * 60_000);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(11 * 60_000);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // PeerJS reads peer.options.config for each new connection.
+    expect(peer.options).toMatchObject({
+      config: { iceServers: [{ urls: 'turn:relay.example', credential: 'c2' }] },
+    });
+    close();
+  });
+
+  it('asks again within seconds when a room opened without credentials, then less often', async () => {
+    let isUp = false;
+    const iceServers = [{ urls: 'turn:relay.example', username: 'u', credential: 'late' }];
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(isUp ? Response.json({ iceServers }) : new Response('', { status: 503 })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { peer, close } = await freshRoom();
+    expect(peer.options).not.toHaveProperty('config');
+    vi.advanceTimersByTime(8000);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(8000);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    isUp = true;
+    vi.advanceTimersByTime(8000);
+    await flush();
+    expect(peer.options).toMatchObject({ config: { iceServers } });
+    close();
+    vi.advanceTimersByTime(3 * HOUR_MS);
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it('sends the Turnstile token as JSON when the bot check is configured', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 10 * HOUR_MS);

@@ -6,7 +6,7 @@
   import { setActiveRoom } from '../lib/p2p';
   import { soundOn } from '../lib/sound';
   import { screen } from '../lib/stores';
-  import { theme } from '../lib/theme';
+  import { chooseTheme, theme } from '../lib/theme';
   import Button from '../lib/ui/Button.svelte';
   import Chip from '../lib/ui/Chip.svelte';
   import Wordmark from '../lib/ui/Wordmark.svelte';
@@ -57,10 +57,12 @@
   </div>
 
   <div class="languages" role="group" aria-label={$t('home.themeLabel')}>
-    <Chip on={$theme === 'light'} onclick={() => theme.set('light')}
+    <Chip on={$theme === 'light'} onclick={() => chooseTheme('light')}
       >☀️ {$t('home.theme.light')}</Chip
     >
-    <Chip on={$theme === 'dark'} onclick={() => theme.set('dark')}>🌙 {$t('home.theme.dark')}</Chip>
+    <Chip on={$theme === 'dark'} onclick={() => chooseTheme('dark')}
+      >🌙 {$t('home.theme.dark')}</Chip
+    >
     <Chip on={$soundOn} onclick={() => soundOn.set(!$soundOn)}>
       {$soundOn ? '🔊' : '🔇'}
       {$t('home.sound')}

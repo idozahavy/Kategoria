@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
 
   import { trackEvent } from '../lib/analytics';
   import { deleteGame, listSaves, loadGame } from '../lib/db';
   import { screenForGame } from '../lib/game';
+  import { reopenGameRoom } from '../lib/hosting';
   import { t } from '../lib/i18n';
-  import { reopenRoom, setActiveRoom } from '../lib/p2p';
-  import { game, screen } from '../lib/stores';
+  import { game, persistGame, screen } from '../lib/stores';
+  import { resumeTurnClock } from '../lib/turnclock';
   import type { SaveSummary } from '../lib/types';
   import Button from '../lib/ui/Button.svelte';
   import Card from '../lib/ui/Card.svelte';
@@ -16,9 +17,16 @@
   let saves = $state<SaveSummary[]>([]);
   let loading = $state(true);
   let confirmDeleteId = $state<string | null>(null);
+  /** The game being opened (its room can take seconds): no second tap meanwhile. */
+  let openingId = $state<string | null>(null);
 
   onMount(() => {
     void refresh();
+  });
+
+  let isGone = false;
+  onDestroy(() => {
+    isGone = true;
   });
 
   async function refresh(): Promise<void> {
@@ -32,28 +40,28 @@
   }
 
   async function continueGame(id: string): Promise<void> {
-    const loaded = await loadGame(id);
-    if (!loaded) return;
-    trackEvent('game_resume', { remote: loaded.settings.isRemote === true });
-    if (loaded.settings.isRemote === true && loaded.settings.roomCode !== undefined) {
-      // Reopen the room under its old code so guests can rejoin their seats.
-      try {
-        const room = await reopenRoom(
-          loaded.settings.roomCode,
-          loaded.players.map((p) => ({
-            playerId: p.id,
-            name: p.name,
-            avatar: p.avatar,
-            deviceId: p.deviceId,
-          })),
-        );
-        setActiveRoom(room);
-      } catch {
-        // Room couldn't be reopened — the host can still end the round alone.
+    if (openingId !== null) return;
+    openingId = id;
+    try {
+      const loaded = await loadGame(id);
+      if (isGone) return;
+      if (!loaded) {
+        await refresh(); // deleted in another tab
+        return;
       }
+      // Its room comes back under the old code, so the phones find their seats.
+      if (!(await reopenGameRoom(loaded, () => !isGone))) return;
+      trackEvent('game_resume', { remote: loaded.settings.isRemote === true });
+      resumeTurnClock(loaded, Date.now());
+      // Saved at once: a reload before the next word would read the old clock.
+      persistGame(loaded);
+      game.set(loaded);
+      screen.set(screenForGame(loaded));
+    } catch (error) {
+      console.error('Opening the saved game failed', error);
+    } finally {
+      openingId = null;
     }
-    game.set(loaded);
-    screen.set(screenForGame(loaded));
   }
 
   function askDelete(id: string): void {
@@ -114,11 +122,18 @@
               </span>
             </div>
             <div class="save-actions">
-              <Button variant="primary" onclick={() => continueGame(save.id)}
-                >{$t('resume.continue')}</Button
+              <Button
+                variant="primary"
+                disabled={openingId !== null}
+                onclick={() => void continueGame(save.id)}
+                >{$t(
+                  openingId === save.id && save.isRemote ? 'lobby.opening' : 'resume.continue',
+                )}</Button
               >
-              <Button variant="ghost" onclick={() => askDelete(save.id)}
-                >{$t('resume.delete')}</Button
+              <Button
+                variant="ghost"
+                disabled={openingId !== null}
+                onclick={() => askDelete(save.id)}>{$t('resume.delete')}</Button
               >
             </div>
           </div>

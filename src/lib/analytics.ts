@@ -30,10 +30,24 @@ declare global {
 
 /** Every custom event the app reports, so the dashboard vocabulary stays small. */
 export type AnalyticsEvent =
-  'game_start' | 'round_end' | 'game_finish' | 'game_resume' | 'room_create' | 'room_join';
+  | 'game_start'
+  | 'round_end'
+  | 'game_finish'
+  | 'game_resume'
+  /** A room opened, or didn't: { ms, turn } and { reason, ms, turn }. */
+  | 'room_create'
+  | 'room_create_fail'
+  /** The host's room is findable again after the broker dropped it: { ms }. */
+  | 'room_back'
+  /** A player joined, or was told they couldn't: { ms, turn } and { reason, ms, turn }. */
+  | 'room_join'
+  | 'room_join_fail'
+  /** A phone that lost its room is back, or isn't: { ms, tries, phase } and { …, reason }. */
+  | 'link_back'
+  | 'link_gave_up';
 
 const SCRIPT_URL = 'https://cloud.umami.is/script.js';
-/** Calls made before the script arrives wait here; more than this means it never will. */
+/** Calls made before the script arrives, or while offline, wait here; any beyond this are dropped. */
 const MAX_PENDING = 20;
 /** A tracker that hasn't loaded by then never will (blocked, captive portal); stop queueing. */
 const LOAD_TIMEOUT_MS = 15_000;
@@ -68,34 +82,46 @@ export function initAnalytics(): boolean {
     clearTimeout(timer);
     if (status !== 'loading') return; // gave up already — stay consistent with initAnalytics()
     status = 'ready';
-    const api = typeof window === 'undefined' ? undefined : window.umami;
-    const queued = pending;
-    pending = [];
-    if (api === undefined) return;
-    for (const call of queued) call(api);
+    flush();
   };
   script.onerror = () => {
     clearTimeout(timer);
     fail();
   };
   document.head.append(script);
+  if (typeof window !== 'undefined') window.addEventListener('online', flush);
   status = 'loading';
   return true;
 }
 
-function dispatch(call: Call): void {
-  if (status === 'loading') {
-    if (pending.length < MAX_PENDING) pending.push(call);
-    return;
-  }
-  if (status !== 'ready' || typeof window === 'undefined') return;
-  const api = window.umami;
+/**
+ * The tracker sends each call once and forgets it, so one made without a
+ * network is lost, and those tell of the very connection trouble worth knowing.
+ */
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && !((navigator.onLine as boolean | undefined) ?? true);
+}
+
+/** Send what waited, in order, once the tracker is there and the network too. */
+function flush(): void {
+  if (status !== 'ready' || isOffline()) return;
+  const queued = pending;
+  pending = [];
+  const api = typeof window === 'undefined' ? undefined : window.umami;
   if (api === undefined) return;
-  try {
-    call(api);
-  } catch (error) {
-    console.error('analytics call failed', error);
+  for (const call of queued) {
+    try {
+      call(api);
+    } catch (error) {
+      console.error('analytics call failed', error);
+    }
   }
+}
+
+function dispatch(call: Call): void {
+  if (status !== 'loading' && status !== 'ready') return;
+  if (pending.length < MAX_PENDING) pending.push(call);
+  flush();
 }
 
 /** Reports a screen as a page view (`/` for home, `/round`, …). */

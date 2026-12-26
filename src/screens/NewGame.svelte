@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { get } from 'svelte/store';
 
   import { trackEvent } from '../lib/analytics';
@@ -11,7 +11,7 @@
     readCategoryPrefs,
     writeCategoryPrefs,
   } from '../lib/categoryprefs';
-  import { listProfiles, saveGame, touchProfile } from '../lib/db';
+  import { listProfiles, touchProfile } from '../lib/db';
   import {
     createGame,
     DEFAULT_CATEGORY_IDS,
@@ -19,9 +19,17 @@
     startNextRound,
     TIMER_OPTIONS,
   } from '../lib/game';
+  import { hostRoom } from '../lib/hosting';
   import { availablePacks, categoryName, getPack, t, tn, uiLanguage } from '../lib/i18n';
-  import { createRoom, type GuestInfo, type HostRoom, setActiveRoom } from '../lib/p2p';
-  import { game, screen, setupTemplate } from '../lib/stores';
+  import { forgetLobby, readSavedLobby, rememberLobby } from '../lib/lobby';
+  import { createRoom, type GuestInfo, type HostRoom, reopenRoom, setActiveRoom } from '../lib/p2p';
+  import {
+    draftKey,
+    pictureForProfile,
+    type PlayerDraft,
+    withoutPlayer,
+  } from '../lib/playerdrafts';
+  import { game, persistGame, screen, setupTemplate } from '../lib/stores';
   import type { PlayerProfile } from '../lib/types';
   import type {
     CategoryDef,
@@ -40,8 +48,6 @@
   import Stepper from '../lib/ui/Stepper.svelte';
   import TextInput from '../lib/ui/TextInput.svelte';
   import TopBar from '../lib/ui/TopBar.svelte';
-
-  type PlayerDraft = { id: string; name: string; avatar?: string; isBot?: boolean };
 
   const BUILTIN_CATEGORY_KEYS = [
     'animal',
@@ -96,6 +102,8 @@
           name: p.name === $t('setup.soloName') ? '' : p.name,
           avatar: p.avatar,
           isBot: p.isBot,
+          // Starting that game saved the picture to the player's profile.
+          savedPictureOf: p.avatar === undefined ? undefined : draftKey(p.name),
         }))
       : [{ id: newId(), name: '' }],
   );
@@ -107,14 +115,26 @@
   let roomError = $state('');
   let openingRoom = $state(false);
   let guestList = $state<GuestInfo[]>([]);
+  /** Phones that dropped out of the lobby; they keep their place if the game starts. */
+  const awayNames = $derived(guestList.filter((g) => g.isAway === true).map((g) => g.name));
   let profiles = $state<PlayerProfile[]>([]);
   let qrDataUrl = $state('');
   let avatarPickerFor = $state<string | null>(null);
+  let avatarError = $state('');
   let avatarFileInput: HTMLInputElement | undefined = $state();
 
-  function pickAvatar(avatar: string | undefined): void {
-    const p = players.find((p) => p.id === avatarPickerFor);
+  function openAvatarPicker(playerId: string): void {
+    avatarError = '';
+    avatarPickerFor = playerId;
+  }
+
+  function setAvatar(playerId: string | null, avatar: string | undefined): void {
+    const p = players.find((p) => p.id === playerId);
     if (p) p.avatar = avatar;
+  }
+
+  function pickAvatar(avatar: string | undefined): void {
+    setAvatar(avatarPickerFor, avatar);
     avatarPickerFor = null;
   }
 
@@ -122,10 +142,31 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file) return;
+    // A big photo takes a moment: by then the picker may be closed, or open
+    // for somebody else.
+    const playerId = avatarPickerFor;
+    if (!file || playerId === null) return;
+    avatarError = '';
     const avatar = await fileToAvatar(file);
-    if (avatar !== null) pickAvatar(avatar);
+    const isStillPicking = avatarPickerFor === playerId;
+    if (avatar !== null) {
+      setAvatar(playerId, avatar);
+      if (isStillPicking) avatarPickerFor = null;
+    } else if (isStillPicking) {
+      avatarError = $t('setup.avatar.unreadable');
+    }
   }
+
+  onMount(() => {
+    // The host tab reloaded in the lobby: take the room back, code and all.
+    if (readSavedLobby() !== null) void selectRemote();
+  });
+
+  onDestroy(() => {
+    roomAttempt += 1; // a room still opening is no longer wanted
+    room?.onGuestsChange(null);
+    forgetLobby(); // a started game restores from its save, a closed room not at all
+  });
 
   onMount(async () => {
     try {
@@ -137,7 +178,7 @@
 
   /** The seat a saved player is sitting in, if any. */
   function seatOf(prof: PlayerProfile): PlayerDraft | undefined {
-    return players.find((p) => p.name.trim().toLocaleLowerCase() === prof.key);
+    return players.find((p) => draftKey(p.name) === prof.key);
   }
 
   /**
@@ -153,20 +194,17 @@
     stepError = '';
     const seat = seatOf(prof);
     if (seat) {
-      // The last seat can't go; it just empties.
-      if (players.length > 1) removePlayer(seat.id);
-      else {
-        seat.name = '';
-        seat.avatar = undefined;
-      }
+      removePlayer(seat.id);
       return;
     }
+    const savedPictureOf = prof.avatar === undefined ? undefined : prof.key;
     const empty = players.find((p) => p.name.trim() === '');
     if (empty) {
       empty.name = prof.name;
       empty.avatar = prof.avatar;
+      empty.savedPictureOf = savedPictureOf;
     } else if (players.length < 8) {
-      players.push({ id: newId(), name: prof.name, avatar: prof.avatar });
+      players.push({ id: newId(), name: prof.name, avatar: prof.avatar, savedPictureOf });
     }
   }
 
@@ -258,6 +296,9 @@
   function selectLocal(): void {
     playStyle = 'local';
     stepError = '';
+    roomAttempt += 1; // a room still opening is no longer wanted
+    openingRoom = false;
+    forgetLobby();
     if (room) {
       setActiveRoom(null); // closes the room; joined guests are told it ended
       room = null;
@@ -266,26 +307,40 @@
     }
   }
 
+  /** Only the latest attempt to open a room counts; leaving or switching back cancels it. */
+  let roomAttempt = 0;
+
   async function selectRemote(): Promise<void> {
     playStyle = 'remote';
     stepError = '';
     if (room || openingRoom) return;
     openingRoom = true;
     roomError = '';
+    roomAttempt += 1;
+    const attempt = roomAttempt;
+    const isStillWanted = (): boolean => attempt === roomAttempt;
+    const lobby = readSavedLobby();
     try {
-      const r = await createRoom();
+      const r = await hostRoom(
+        lobby === null ? createRoom() : reopenRoom(lobby.code, lobby.guests, { isLobby: true }),
+        isStillWanted,
+      );
+      if (r === null) return;
       room = r;
-      setActiveRoom(r);
       roomCode = r.code;
-      r.onGuestsChange((guests) => {
-        guestList = guests;
-      });
-      guestList = r.guests();
-    } catch {
-      roomError = $t('error.roomCreate');
+      r.onGuestsChange(showGuests);
+      showGuests(r.guests());
+    } catch (error) {
+      console.error('Opening the room failed', error);
+      if (isStillWanted()) roomError = $t('error.roomCreate');
     } finally {
-      openingRoom = false;
+      if (isStillWanted()) openingRoom = false;
     }
+  }
+
+  function showGuests(guests: GuestInfo[]): void {
+    guestList = guests;
+    rememberLobby(roomCode, guests);
   }
 
   function addPlayer(): void {
@@ -294,8 +349,7 @@
   }
 
   function removePlayer(id: string): void {
-    if (players.length <= 1) return;
-    players = players.filter((p) => p.id !== id);
+    players = withoutPlayer(players, id);
   }
 
   function toggleCategory(id: string): void {
@@ -405,7 +459,9 @@
     // Remember the humans for quick-pick and the family leaderboard (the
     // anonymous solo default stays out of both).
     for (const p of finalPlayers) {
-      if (p.isBot !== true && p.name !== $t('setup.soloName')) void touchProfile(p.name, p.avatar);
+      if (p.isBot === true || p.name === $t('setup.soloName')) continue;
+      const draft = isRemote ? undefined : players.find((d) => d.id === p.id);
+      void touchProfile(p.name, draft ? pictureForProfile(draft) : p.avatar);
     }
     if (isRemote) room?.lock();
     // Copy to plain objects: $state proxies can't pass structuredClone/IndexedDB.
@@ -435,7 +491,7 @@
     };
     const state = createGame(settings, finalPlayers);
     startNextRound(state);
-    void saveGame(state);
+    persistGame(state);
     game.set(state);
     trackEvent('game_start', {
       players: finalPlayers.length,
@@ -506,7 +562,7 @@
                 class="avatar-btn"
                 class:is-empty={player.avatar === undefined}
                 aria-label={$t('setup.avatar')}
-                onclick={() => (avatarPickerFor = player.id)}
+                onclick={() => openAvatarPicker(player.id)}
               >
                 <Avatar name={player.name} avatar={player.avatar} colorIndex={i + 1} size={44} />
               </button>
@@ -561,9 +617,19 @@
           <p class="joined-count">{$tn('lobby.joined', guestList.length)}</p>
           <div class="roster">
             {#each guestList as g (g.playerId)}
-              <span class="roster-chip">
+              <span class="roster-chip" class:away={g.isAway === true}>
                 <Avatar name={g.name} avatar={g.avatar} size={22} />
-                {g.name}
+                {g.isAway === true ? '📴 ' : ''}{g.name}
+                {#if g.isAway === true}
+                  <button
+                    type="button"
+                    class="chip-remove"
+                    aria-label="{$t('common.remove')}: {g.name}"
+                    onclick={() => room?.removeSeat(g.playerId)}
+                  >
+                    ✕
+                  </button>
+                {/if}
               </span>
             {/each}
           </div>
@@ -788,6 +854,11 @@
         {$t('setup.next')}
       </Button>
     {:else}
+      {#if playStyle === 'remote' && awayNames.length > 0}
+        <p class="away-note">
+          📴 {$t('lobby.away').replace('{names}', awayNames.join(', '))}
+        </p>
+      {/if}
       <Button variant="accent" block disabled={starting} onclick={startGame}
         >{$t('setup.start')}</Button
       >
@@ -797,6 +868,9 @@
 
 <Modal open={avatarPickerFor !== null} onclose={() => (avatarPickerFor = null)}>
   <p class="avatar-title">{$t('setup.avatar')}</p>
+  {#if avatarError !== ''}
+    <p class="step-error" role="alert">{avatarError}</p>
+  {/if}
   <div class="emoji-grid">
     {#each AVATAR_EMOJI as emoji (emoji)}
       <button type="button" class="emoji-option" onclick={() => pickAvatar(emoji)}>{emoji}</button>
@@ -1085,8 +1159,22 @@
     padding-inline: var(--space-3);
     font-weight: var(--font-weight-subheading);
   }
+  /* The phone dropped out; same look as an away phone in the round and the vote. */
+  .roster-chip.away {
+    background: transparent;
+    border-color: var(--color-border-strong);
+    border-style: dashed;
+    color: var(--color-muted);
+  }
   .footer {
     flex-shrink: 0;
+  }
+  .away-note {
+    color: var(--color-muted);
+    font-size: var(--font-size-small);
+    font-weight: var(--font-weight-subheading);
+    text-align: center;
+    margin-block-end: var(--space-2);
   }
   .step-error {
     color: var(--color-danger);

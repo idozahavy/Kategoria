@@ -4,6 +4,13 @@
   import { AVATAR_EMOJI, fileToAvatar } from '../lib/avatar';
   import { invalidReason, matchesLetter } from '../lib/game';
   import {
+    createDraftSender,
+    gameIdOf,
+    isSameRound,
+    takeUpRound,
+    type Words,
+  } from '../lib/guestround';
+  import {
     forgetGuestDraft,
     forgetGuestSeat,
     readGuestDraft,
@@ -23,6 +30,13 @@
     roomCodeProblem,
   } from '../lib/p2p';
   import { hasCamera, roomCodeFromScan, startQrScan } from '../lib/qrscan';
+  import {
+    type Connecting,
+    isRefusal,
+    type LinkPhase,
+    startJoining,
+    startReconnecting,
+  } from '../lib/reconnect';
   import { resultsText, shareText } from '../lib/share';
   import { playFanfare, vibrate } from '../lib/sound';
   import { screen } from '../lib/stores';
@@ -109,21 +123,19 @@
       scannedCode === '' ||
       normalizeRoomCode(scannedCode) === savedSeat.code);
 
-  function rememberSession(): void {
-    rememberGuestSeat({ code: normalizeRoomCode(code), name: name.trim(), avatar });
-  }
-
-  function forgetSession(): void {
-    forgetGuestSeat();
-  }
   let round = $state<RoundMsg | null>(null);
+  /** The results of `round` came in: the same letter and index again is a new round. */
+  let isRoundSpent = false;
   let vote = $state<VoteMsg | null>(null);
   let results = $state<ResultsMsg | null>(null);
   let scores = $state<ScoresMsg | null>(null);
-  // Votes already cast this session: a replayed vote (reconnect) stays "sent".
-  const votedIds = new Set<string>();
-  let answers = $state<Record<string, string>>({});
-  let submitted = $state(false);
+  // Votes already cast, by vote id. One tapped into a dying link never arrived,
+  // so it is sent again when the host replays that vote.
+  const castVotes = new Map<string, VoteChoice>();
+  let answers = $state<Words>({});
+  /** The words last sent as this round's answers; null while still typing. */
+  let sentAnswers = $state.raw<Words | null>(null);
+  const isSubmitted = $derived(sentAnswers !== null);
   let timeLeft = $state<number | null>(null);
   // Wall-clock anchor for the countdown, so a throttled background tab
   // doesn't slow the timer down (the host's clock keeps running regardless).
@@ -145,27 +157,44 @@
     pingTimer = null;
   }
 
-  /** Waits between automatic reconnect attempts after the connection drops. */
-  const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Joining, or getting back in: never more than one of these at a time. */
+  let connecting: Connecting | null = null;
+  /** This device has a seat in the room it is connecting to (it isn't joining for the first time). */
+  let hasSeat = false;
+  /** Reconnecting takes long enough to say what helps. */
+  let isReconnectSlow = $state(false);
 
-  function stopReconnect(): void {
-    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+  function stopConnecting(isLeaving: boolean): void {
+    connecting?.cancel(isLeaving);
+    connecting = null;
+  }
+
+  /** Let go of the live connection, if any. Leaving gives up the seat, closing keeps it. */
+  function dropSession(isLeaving: boolean): void {
+    stopPing();
+    drafts.cancel();
+    session?.onClose(null);
+    if (isLeaving) session?.leave();
+    else session?.close();
+    session = null;
   }
 
   onDestroy(() => {
-    stopPing();
-    stopReconnect();
-    session?.onClose(null);
-    session?.close();
-    session = null;
+    // Off this screen the seat stays ours to come back to, once we have one.
+    stopConnecting(!hasSeat);
+    dropSession(false);
     keepScreenOn('guest', false);
   });
 
+  /** The host closed the room: there is nothing to reconnect to. */
+  let isEnded = $state(false);
+  /** A phone left on the final scores waits this long for "Play again" before it may sleep. */
+  const SCORES_AWAKE_MS = 3 * 60_000;
+
   // In a room, the phone stays awake: one that sleeps misses the round.
   $effect(() => {
-    keepScreenOn('guest', phase !== 'form' && phase !== 'error' && phase !== 'scores');
+    if (phase === 'scores') keepScreenOn('guest', !isEnded, SCORES_AWAKE_MS);
+    else keepScreenOn('guest', phase !== 'form' && phase !== 'error');
   });
 
   /** What the code field says about a code that can't be a room code. */
@@ -182,55 +211,93 @@
     return 'join.error.network';
   }
 
-  /** The answers payload last sent, so a reconnect can resend it. */
-  let sentAnswers: Record<string, string> | null = null;
+  function showError(key: string): void {
+    errorKey = key;
+    phase = 'error';
+    isLeaveConfirmOpen = false;
+  }
+
+  /** Every word as the host accepts it. */
+  function wordsToSend(): Words {
+    return Object.fromEntries(
+      Object.entries(answers).map(([id, w]) => [id, w.slice(0, MAX_ANSWER_LENGTH)]),
+    );
+  }
+
+  /** The words typed so far go ahead of the final ones, in case this phone is gone by then. */
+  const drafts = createDraftSender(() => {
+    const r = round;
+    if (!session || !r || phase !== 'entry' || isSubmitted) return;
+    session.send({
+      type: 'draft',
+      ...gameIdOf(r),
+      roundIndex: r.roundIndex,
+      answers: wordsToSend(),
+    });
+  });
+
+  function typeWord(categoryId: string, word: string): void {
+    answers[categoryId] = word;
+    drafts.schedule();
+  }
+
+  /**
+   * A round, new or replayed (we reconnected, or the host reloaded). Words
+   * this phone already has for it, in memory or saved before a reload, are
+   * kept, and a sent sheet doesn't open again.
+   */
+  function takeRound(msg: RoundMsg): void {
+    const isReplay = round !== null && !isRoundSpent && isSameRound(round, msg);
+    const held = isReplay
+      ? { answers, sent: sentAnswers }
+      : readGuestDraft(normalizeRoomCode(code), msg);
+    const next = takeUpRound(msg.seconds, held);
+    drafts.cancel();
+    round = msg;
+    isRoundSpent = false;
+    roundReceivedAt = Date.now();
+    if (!isReplay) answers = { ...next.answers };
+    sentAnswers = next.sent;
+    phase = 'entry';
+    if (next.action === 'resend') sendAnswers();
+    else if (next.action === 'send') submitAnswers();
+    else if (next.action === 'draft') drafts.sendNow();
+  }
 
   function handleMessage(msg: HostMessage): void {
     if (msg.type === 'roster') {
       roster = msg.names;
     } else if (msg.type === 'round') {
-      // The same round again is a replay (we reconnected, or the host
-      // reloaded): keep what was typed, and don't reopen a sent sheet.
-      const isReplay =
-        round?.roundIndex === msg.roundIndex && (phase === 'entry' || phase === 'waiting');
-      round = msg;
-      roundReceivedAt = Date.now();
-      if (isReplay && submitted) {
-        // The host may have missed the first send — sending again is harmless.
-        if (sentAnswers)
-          session?.send({ type: 'answers', roundIndex: msg.roundIndex, answers: sentAnswers });
-        phase = 'waiting';
-        return;
-      }
-      if (!isReplay) {
-        // Rejoined after a reload: the words typed (or sent) before it are
-        // still this round's.
-        const draft = readGuestDraft(normalizeRoomCode(code), msg.roundIndex);
-        answers = { ...draft?.answers };
-        submitted = draft !== null && draft.sent !== null;
-        sentAnswers = draft?.sent ?? null;
-        if (sentAnswers) {
-          session?.send({ type: 'answers', roundIndex: msg.roundIndex, answers: sentAnswers });
-          phase = 'waiting';
-          return;
-        }
-      }
-      phase = 'entry';
+      takeRound(msg);
+    } else if (msg.type === 'closed') {
+      // Too late to type or send: the words are being checked.
+      drafts.cancel();
+      phase = 'waiting';
     } else if (msg.type === 'vote') {
       vote = msg;
-      if (msg.ownerIds.includes(playerId)) phase = 'vote-own';
-      else phase = votedIds.has(msg.voteId) ? 'voted' : 'vote';
+      const choice = castVotes.get(msg.voteId);
+      if (msg.ownerIds.includes(playerId)) {
+        phase = 'vote-own';
+      } else if (choice === undefined) {
+        phase = 'vote';
+      } else {
+        session?.send({ type: 'vote', voteId: msg.voteId, choice });
+        phase = 'voted';
+      }
     } else if (msg.type === 'stop') {
       // The round is ending: whatever is typed counts, like when the clock runs out.
       if (phase === 'entry' && round?.roundIndex === msg.roundIndex) submitAnswers();
     } else if (msg.type === 'results') {
       forgetGuestDraft();
+      isRoundSpent = true;
       results = msg;
       const mine = msg.categories.flatMap((c) => c.answers).find((a) => a.playerId === playerId);
       if (mine) myName = mine.name;
       phase = 'results';
     } else if (msg.type === 'scores') {
       forgetGuestDraft();
+      isRoundSpent = true;
+      isLeaveConfirmOpen = false;
       // A replay after a reconnect doesn't celebrate twice.
       if (phase !== 'scores' && msg.rows.some((r) => r.isWinner)) {
         playFanfare();
@@ -239,12 +306,12 @@
       scores = msg;
       phase = 'scores';
     } else if (msg.type === 'ended') {
-      forgetSession();
+      isEnded = true;
+      hasSeat = false;
+      forgetGuestSeat(); // but not the words: the host may resume the game
+      dropSession(false);
       // Final scores stay up even when the host closes the room afterwards.
-      if (phase !== 'scores') {
-        errorKey = 'join.error.hostLeft';
-        phase = 'error';
-      }
+      if (phase !== 'scores') showError('join.error.hostLeft');
     }
   }
 
@@ -268,95 +335,129 @@
     session = s;
     playerId = s.playerId;
     if (myName === '') myName = name.trim();
-    rememberSession();
+    hasSeat = true;
+    isEnded = false;
+    rememberGuestSeat({ code: normalizeRoomCode(code), name: name.trim(), avatar });
     s.onMessage(handleMessage);
     s.onClose(() => {
       stopPing();
+      drafts.cancel();
       session = null;
-      if (phase === 'scores' || phase === 'error' || phase === 'form') return;
-      void reconnect();
+      if (phase !== 'error' && phase !== 'form') reconnect();
     });
     startPing();
   }
 
-  /**
-   * A dropped connection (flaky Wi-Fi, the host reloading) retries on its own
-   * with growing pauses. The same device reclaims its seat, and the host
-   * replays the current screen; only when every attempt fails does the player
-   * see the error.
-   */
-  async function reconnect(): Promise<void> {
-    const resumeAt = phase === 'reconnecting' || phase === 'connecting' ? 'lobby' : phase;
-    phase = 'reconnecting';
-    for (const delay of RECONNECT_DELAYS_MS) {
-      await new Promise<void>((resolve) => {
-        reconnectTimer = setTimeout(resolve, delay);
-      });
-      reconnectTimer = null;
-      if (phase !== 'reconnecting') return; // the player left meanwhile
-      try {
-        const s = await joinRoom(code, name.trim(), avatar);
-        if (phase !== 'reconnecting') {
-          s.close();
-          return;
-        }
-        wireSession(s);
-        // Back where we were until the host's replay says otherwise.
-        phase = resumeAt;
-        return;
-      } catch {
-        // host not reachable yet (maybe reloading) — wait and try again
-      }
-    }
-    errorKey = 'join.error.disconnected';
-    phase = 'error';
+  const connect = (signal: AbortSignal): Promise<GuestSession> =>
+    joinRoom(code, name.trim(), avatar, signal);
+
+  function linkPhaseOf(p: GuestPhase): LinkPhase {
+    if (p === 'vote-own' || p === 'voted') return 'vote';
+    if (p === 'form' || p === 'connecting' || p === 'reconnecting' || p === 'error') return 'lobby';
+    return p;
   }
 
-  async function join(): Promise<void> {
+  /**
+   * A dropped connection (flaky Wi-Fi, the host reloading) retries on its own.
+   * The same device reclaims its seat, and the host replays the current
+   * screen. The final scores stay up meanwhile: the player only needs the link
+   * for "Play again".
+   */
+  function reconnect(): void {
+    const resumeAt = phase === 'reconnecting' || phase === 'connecting' ? 'lobby' : phase;
+    const isQuiet = resumeAt === 'scores';
+    stopConnecting(false);
+    isReconnectSlow = false;
+    if (!isQuiet) phase = 'reconnecting';
+    connecting = startReconnecting(
+      {
+        connect,
+        onSlow: () => (isReconnectSlow = true),
+        onJoined: (s) => {
+          connecting = null;
+          wireSession(s);
+          // Back where we were until the host's replay says otherwise.
+          phase = resumeAt;
+        },
+        onGiveUp: (e) => {
+          connecting = null;
+          if (isRefusal(e)) {
+            hasSeat = false;
+            forgetGuestSeat();
+          }
+          if (!isQuiet) {
+            showError(isRefusal(e) ? 'join.error.started' : 'join.error.disconnected');
+          }
+        },
+      },
+      linkPhaseOf(resumeAt),
+    );
+  }
+
+  function join(): void {
     const problem = roomCodeProblem(code);
     codeError = problem === null ? '' : $t(CODE_PROBLEM_KEYS[problem]);
     nameError = name.trim() === '' ? $t('join.error.emptyName') : '';
     if (codeError !== '' || nameError !== '') return;
+    stopConnecting(false);
+    hasSeat = false;
     phase = 'connecting';
-    try {
-      wireSession(await joinRoom(code, name.trim(), avatar));
-      phase = 'lobby';
-    } catch (e) {
-      errorKey = joinErrorKey(e);
-      phase = 'error';
-    }
+    connecting = startJoining(
+      {
+        connect,
+        onJoined: (s) => {
+          connecting = null;
+          wireSession(s);
+          phase = 'lobby';
+        },
+        onGiveUp: (e) => {
+          connecting = null;
+          showError(joinErrorKey(e));
+        },
+      },
+      { isRejoin: false },
+    );
   }
 
   /**
    * Back into the room this tab was seated in. The host hands the same seat
-   * back and replays the current screen. A room that is gone falls back to
-   * the prefilled form; a network hiccup keeps retrying like a dropped
-   * connection does.
+   * back and replays the current screen. The host may be reloading too, so one
+   * "no such room" proves nothing; only after a while does the filled-in form
+   * come back. The seat and words stay remembered unless the room refused us.
    */
-  async function rejoin(): Promise<void> {
+  function rejoin(): void {
+    hasSeat = true;
     phase = 'connecting';
-    try {
-      wireSession(await joinRoom(code, name.trim(), avatar));
-      phase = 'lobby'; // until the host's replay says where the game is
-    } catch (e) {
-      if (phase !== 'connecting') return; // the player left meanwhile
-      if (e instanceof Error && (e.message === 'not-found' || e.message === 'started')) {
-        forgetSession();
-        codeError = $t(joinErrorKey(e));
-        phase = 'form';
-        return;
-      }
-      void reconnect();
-    }
+    connecting = startJoining(
+      {
+        connect,
+        onRetry: () => (phase = 'reconnecting'),
+        onSlow: () => (isReconnectSlow = true),
+        onJoined: (s) => {
+          connecting = null;
+          wireSession(s);
+          phase = 'lobby'; // until the host's replay says where the game is
+        },
+        onGiveUp: (e) => {
+          connecting = null;
+          hasSeat = false;
+          if (isRefusal(e)) forgetGuestSeat();
+          codeError = $t(joinErrorKey(e));
+          phase = 'form';
+        },
+      },
+      { isRejoin: true },
+    );
   }
 
   // Keep this round's words in the tab, so a reload rejoins with them.
   $effect(() => {
     const r = round;
     if (!r || (phase !== 'entry' && phase !== 'waiting')) return;
-    void submitted; // re-save once the words are sent
     saveGuestDraft({
       code: normalizeRoomCode(code),
+      ...gameIdOf(r),
+      letter: r.letter,
       roundIndex: r.roundIndex,
       answers: { ...answers },
       sent: sentAnswers,
@@ -364,20 +465,42 @@
   });
 
   function submitAnswers(): void {
+    if (!session || !round || isSubmitted) return;
+    sentAnswers = wordsToSend();
+    sendAnswers();
+  }
+
+  /** Send, or resend: the host may have missed the first time, and twice is harmless. */
+  function sendAnswers(): void {
     const r = round;
-    if (!session || !r || submitted) return;
-    submitted = true;
-    sentAnswers = Object.fromEntries(
-      Object.entries(answers).map(([id, w]) => [id, w.slice(0, MAX_ANSWER_LENGTH)]),
-    );
-    session.send({ type: 'answers', roundIndex: r.roundIndex, answers: sentAnswers });
+    if (!session || !r || sentAnswers === null) return;
+    drafts.cancel();
+    session.send({
+      type: 'answers',
+      ...gameIdOf(r),
+      roundIndex: r.roundIndex,
+      answers: sentAnswers,
+    });
     phase = 'waiting';
   }
 
+  /** A tap meant for the last word must not decide the next one. */
+  const VOTE_GUARD_MS = 500;
+  let isVoteReady = $state(false);
+  const openVoteId = $derived(phase === 'vote' && vote ? vote.voteId : null);
+  $effect(() => {
+    isVoteReady = false;
+    if (openVoteId === null) return;
+    const timer = setTimeout(() => (isVoteReady = true), VOTE_GUARD_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  });
+
   function castVote(choice: VoteChoice): void {
     const v = vote;
-    if (!session || !v || phase !== 'vote') return;
-    votedIds.add(v.voteId);
+    if (!session || !v || phase !== 'vote' || !isVoteReady) return;
+    castVotes.set(v.voteId, choice);
     session.send({ type: 'vote', voteId: v.voteId, choice });
     phase = 'voted';
   }
@@ -424,22 +547,33 @@
     };
   });
 
+  /** The back arrow asks first while there is a game to drop out of. */
+  let isLeaveConfirmOpen = $state(false);
+  const ASK_BEFORE_LEAVING: readonly GuestPhase[] = [
+    'entry',
+    'waiting',
+    'vote',
+    'vote-own',
+    'voted',
+    'results',
+  ];
+
+  function onBack(): void {
+    if (ASK_BEFORE_LEAVING.includes(phase)) isLeaveConfirmOpen = true;
+    else leave();
+  }
+
   function leave(): void {
-    stopPing();
-    stopReconnect();
-    forgetSession();
-    session?.onClose(null);
-    session?.close();
-    session = null;
+    stopConnecting(true);
+    dropSession(true);
+    forgetGuestSeat();
+    forgetGuestDraft();
     screen.set('home');
   }
 
   function retry(): void {
-    stopPing();
-    stopReconnect();
-    session?.onClose(null);
-    session?.close();
-    session = null;
+    stopConnecting(false);
+    dropSession(false);
     phase = 'form';
   }
 
@@ -469,7 +603,7 @@
     codeError = '';
     scannerOpen = false;
     // Name already filled in? Then the scan is the last tap needed.
-    if (name.trim() !== '') void join();
+    if (name.trim() !== '') join();
   }
 
   // Run the camera only while the scanner modal is showing its <video>;
@@ -530,11 +664,11 @@
     return $t(`review.invalid.${invalidReason(word, results?.letter ?? '')}`);
   }
 
-  if (shouldRejoin) void rejoin();
+  if (shouldRejoin) rejoin();
 </script>
 
 <div class="join">
-  <TopBar title={headerTitle} onback={leave} backLabel={$t('setup.back')} />
+  <TopBar title={headerTitle} onback={onBack} backLabel={$t('setup.back')} />
 
   {#if phase === 'form'}
     <div class="content">
@@ -568,13 +702,16 @@
           oninput={() => (nameError = '')}
         />
       </div>
-      <Button variant="accent" block onclick={() => void join()}>{$t('join.go')}</Button>
+      <Button variant="accent" block onclick={join}>{$t('join.go')}</Button>
     </div>
   {:else if phase === 'connecting'}
     <Spinner label={$t('join.connecting')} />
   {:else if phase === 'reconnecting'}
     <Spinner emoji="📶" label={$t('join.reconnecting')} />
     <div class="reconnect-actions">
+      <p class="muted" aria-live="polite">
+        {isReconnectSlow ? $t('join.reconnecting.hint') : ''}
+      </p>
       <Button variant="ghost" onclick={leave}>{$t('join.leave')}</Button>
     </div>
   {:else if phase === 'lobby'}
@@ -606,7 +743,7 @@
             <span class="cat-name">{cat.label}</span>
           </div>
           <TextInput
-            bind:value={() => answers[cat.id] ?? '', (v) => (answers[cat.id] = v)}
+            bind:value={() => answers[cat.id] ?? '', (v) => typeWord(cat.id, v)}
             ariaLabel={cat.label}
             enterkeyhint={i === round.categories.length - 1 ? 'done' : 'next'}
             maxlength={MAX_ANSWER_LENGTH}
@@ -618,7 +755,7 @@
         </Card>
       {/each}
     </div>
-    <Button variant="primary" block disabled={submitted} onclick={submitAnswers}
+    <Button variant="primary" block disabled={isSubmitted} onclick={submitAnswers}
       >{$t('round.done')}</Button
     >
   {:else if phase === 'waiting'}
@@ -631,10 +768,11 @@
       <div class="emoji">🤔</div>
       <p class="big">{voteQuestion}</p>
       <div class="vote-actions">
-        <Button variant="primary" block onclick={() => castVote('yes')}
+        <Button variant="primary" block disabled={!isVoteReady} onclick={() => castVote('yes')}
           >{$t('review.vote.yes')}</Button
         >
-        <Button variant="danger" block onclick={() => castVote('no')}>{$t('review.vote.no')}</Button
+        <Button variant="danger" block disabled={!isVoteReady} onclick={() => castVote('no')}
+          >{$t('review.vote.no')}</Button
         >
       </div>
     </div>
@@ -745,6 +883,16 @@
     </div>
   {/if}
 </div>
+
+<Modal open={isLeaveConfirmOpen} onclose={() => (isLeaveConfirmOpen = false)}>
+  <p class="modal-text">{$t('join.leaveConfirm')}</p>
+  <div class="modal-actions">
+    <Button variant="secondary" block onclick={() => (isLeaveConfirmOpen = false)}
+      >{$t('common.cancel')}</Button
+    >
+    <Button variant="danger" block onclick={leave}>{$t('join.leave')}</Button>
+  </div>
+</Modal>
 
 <Modal open={scannerOpen} onclose={() => (scannerOpen = false)}>
   <p class="avatar-title">{$t('join.scan')}</p>
@@ -936,7 +1084,18 @@
   }
   .reconnect-actions {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-3);
+    text-align: center;
+  }
+  .modal-text {
+    font-weight: var(--font-weight-subheading);
+    margin-block-end: var(--space-4);
+  }
+  .modal-actions {
+    display: flex;
+    gap: var(--space-3);
   }
   .speed-note {
     text-align: center;

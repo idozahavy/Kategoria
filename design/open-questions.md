@@ -20,3 +20,5 @@ _Log undefined visual decisions here instead of improvising; the next `design-sc
 - Leave-while-hosting confirm (App.svelte, on browser/OS Back): reuses the round's leave modal layout (subheading text, secondary Cancel + danger action).
 - Modal panel edge (M6, `Modal.svelte`): provisional `--border-width` `--color-border-strong` border plus `--shadow-card`, because the dark scrim equals the dark page colour and the panel barely stood out. Fold into the M6 spec if kept.
 - Game-over extras (Scoreboard): a ghost "Share results" / "Change setup" pair between "Play again" and "Home", with a muted small note under it after copying. Guest scores screen: secondary "Share results" above "Home".
+- Away players in the lobby (NewGame): provisional dimmed roster chip with 📴 and a remove button, plus a line above Start naming who is away. Shares the look of the round screen's `.wait-chip.away`; register as one component if kept.
+- "Couldn't save" banner (App.svelte): provisional, reuses the room-offline banner's warning style. Decide whether both belong to one banner component.

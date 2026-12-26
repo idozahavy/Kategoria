@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createRoom, type GuestInfo, type HostRoom, reopenRoom, STALE_AFTER_MS } from './p2p';
+import {
+  ABSENT_AFTER_MS,
+  createRoom,
+  type GuestInfo,
+  type HostRoom,
+  reopenRoom,
+  STALE_AFTER_MS,
+} from './p2p';
 import {
   FakeConn,
   FakePeer,
@@ -126,6 +133,42 @@ describe('host room after lock', () => {
     expect(again.conn.sent[2]).toEqual({ ...roundMsg, seconds: 0 });
   });
 
+  it.each([60, null])(
+    "after 'stop' a phone coming back gets no time left, then the stop itself (timer: %s)",
+    async (seconds) => {
+      const { room, peer } = await openRoom();
+      const ida = connectAndHello(peer, 'Ida');
+      room.lock();
+      const round = { ...roundMsg, seconds, gameId: 'g-1' };
+      room.broadcast(round);
+      room.broadcast({ type: 'stop', roundIndex: 0 });
+      ida.conn.emit('close');
+      const back = connectAndHello(peer, 'Ida');
+      expect(back.conn.sent.slice(2)).toEqual([
+        { ...round, seconds: 0 },
+        { type: 'stop', roundIndex: 0 },
+      ]);
+
+      // The next round starts clean.
+      back.conn.emit('close');
+      const next = { ...round, roundIndex: 1 };
+      room.broadcast(next);
+      expect(connectAndHello(peer, 'Ida').conn.sent.slice(2)).toEqual([next]);
+    },
+  );
+
+  it("replays 'closed' to a phone that comes back while the words are being checked", async () => {
+    const { room, peer } = await openRoom();
+    const ida = connectAndHello(peer, 'Ida');
+    room.lock();
+    room.broadcast(roundMsg);
+    room.broadcast({ type: 'stop', roundIndex: 0 });
+    room.broadcast({ type: 'closed', roundIndex: 0 });
+    ida.conn.emit('close');
+    const back = connectAndHello(peer, 'Ida');
+    expect(back.conn.sent.slice(2)).toEqual([{ type: 'closed', roundIndex: 0 }]);
+  });
+
   it('prefers the final scores over the last round when both were sent', async () => {
     const { room, peer } = await openRoom();
     const ida = connectAndHello(peer, 'Ida');
@@ -247,6 +290,21 @@ describe('host room after lock', () => {
     expect(sentTypes(impostor.conn)).not.toContain('received');
   });
 
+  it('a name alone fills the seat of a link gone silent, so a lost device id gets back in', async () => {
+    const { room, peer } = await openRoom();
+    const ida = connectAndHello(peer, 'Ida', { deviceId: 'dev-1' });
+    room.lock();
+    vi.advanceTimersByTime(STALE_AFTER_MS);
+    expect(connectAndHello(peer, 'Ida', { deviceId: 'dev-2' }).conn.sent).toEqual([
+      { type: 'busy' },
+    ]);
+    vi.advanceTimersByTime(1);
+    const back = connectAndHello(peer, 'Ida', { deviceId: 'dev-2' });
+    expect(back.playerId).toBe(ida.playerId);
+    expect(ida.conn.closed).toBe(true); // the dead link is let go of
+    expect(room.connectedIds()).toEqual([ida.playerId]);
+  });
+
   it('hands a live seat to the same device and closes the stale connection', async () => {
     const { room, peer } = await openRoom();
     const ida = connectAndHello(peer, 'Ida', { deviceId: 'dev-1' });
@@ -292,19 +350,163 @@ describe('host room after lock', () => {
   });
 });
 
+/** Let time pass while these phones keep up their heartbeat. */
+function passWithPings(ms: number, ...conns: FakeConn[]): void {
+  for (let left = ms; left > 0; left -= 1000) {
+    vi.advanceTimersByTime(Math.min(left, 1000));
+    for (const conn of conns) conn.emit('data', { type: 'ping' });
+  }
+}
+
+describe('presentIds: who the game waits for', () => {
+  async function threePlayers(): Promise<{
+    room: HostRoom;
+    peer: FakePeer;
+    ida: { conn: FakeConn; playerId: string };
+    ido: { conn: FakeConn; playerId: string };
+    bo: { conn: FakeConn; playerId: string };
+  }> {
+    const { room, peer } = await openRoom();
+    const ida = connectAndHello(peer, 'Ida', { deviceId: 'dev-ida' });
+    const ido = connectAndHello(peer, 'Ido', { deviceId: 'dev-ido' });
+    const bo = connectAndHello(peer, 'Bo', { deviceId: 'dev-bo' });
+    room.lock();
+    return { room, peer, ida, ido, bo };
+  }
+
+  it('gives a phone that dropped 20 s to come back while others are connected', async () => {
+    const { room, ida, ido, bo } = await threePlayers();
+    ida.conn.emit('close');
+    expect(room.connectedIds()).toEqual([ido.playerId, bo.playerId]);
+    passWithPings(ABSENT_AFTER_MS - 1000, ido.conn, bo.conn);
+    expect(room.presentIds()).toEqual([ida.playerId, ido.playerId, bo.playerId]);
+    passWithPings(1000, ido.conn, bo.conn);
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+  });
+
+  it('counts a silent phone as gone from the moment its silence got too long', async () => {
+    const { room, ida, ido, bo } = await threePlayers();
+    const all = [ida.playerId, ido.playerId, bo.playerId];
+    passWithPings(STALE_AFTER_MS + 1000, ido.conn, bo.conn);
+    expect(room.connectedIds()).not.toContain(ida.playerId);
+    passWithPings(ABSENT_AFTER_MS - 2000, ido.conn, bo.conn);
+    expect(room.presentIds()).toEqual(all);
+    passWithPings(1000, ido.conn, bo.conn);
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+    // The dead link finally closing is no news: it must not buy another 20 s.
+    ida.conn.emit('close');
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+  });
+
+  it('nobody runs out of time while no phone is connected; the first one back restarts it', async () => {
+    const { room, peer, ida, ido, bo } = await threePlayers();
+    const all = [ida.playerId, ido.playerId, bo.playerId];
+    for (const p of [ida, ido, bo]) p.conn.emit('close');
+    vi.advanceTimersByTime(10 * 60_000); // the host slept, or lost its network
+    expect(room.connectedIds()).toEqual([]);
+    expect(room.presentIds()).toEqual(all);
+
+    const back = connectAndHello(peer, 'Ida', { deviceId: 'dev-ida' });
+    passWithPings(ABSENT_AFTER_MS - 1000, back.conn);
+    expect(room.presentIds()).toEqual(all);
+    passWithPings(1000, back.conn);
+    expect(room.presentIds()).toEqual([ida.playerId]);
+  });
+
+  it('a host that slept waits again once the first phone is heard, with every link still open', async () => {
+    const { room, ida, ido, bo } = await threePlayers();
+    vi.setSystemTime(Date.now() + 5 * 60_000); // asleep: no pings, no timers
+    ido.conn.emit('data', { type: 'ping' });
+    expect(room.connectedIds()).toEqual([ido.playerId]);
+    expect(room.presentIds()).toEqual([ida.playerId, ido.playerId, bo.playerId]);
+  });
+
+  it('starts everyone over when the room is back on the broker', async () => {
+    const { room, peer, ida, ido, bo } = await threePlayers();
+    ida.conn.emit('close');
+    peer.dropBroker();
+    passWithPings(ABSENT_AFTER_MS, ido.conn, bo.conn);
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+    peer.emit('open'); // only now can Ida find the room again
+    expect(room.presentIds()).toEqual([ida.playerId, ido.playerId, bo.playerId]);
+  });
+
+  it("doesn't wait for a player who tapped Leave, but lets them back in", async () => {
+    const { room, peer, ida, ido, bo } = await threePlayers();
+    const forwarded = vi.fn();
+    room.onGuestMessage(forwarded);
+    ida.conn.emit('data', { type: 'bye' });
+    expect(forwarded).not.toHaveBeenCalled();
+    expect(ida.conn.closed).toBe(true);
+    expect(room.guests()).toHaveLength(3);
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+    ido.conn.emit('close');
+    bo.conn.emit('close');
+    expect(room.presentIds()).toEqual([ido.playerId, bo.playerId]);
+
+    const back = connectAndHello(peer, 'Ida', { deviceId: 'dev-ida' });
+    expect(back.playerId).toBe(ida.playerId);
+    back.conn.emit('close');
+    expect(room.presentIds()).toContain(ida.playerId); // a drop this time
+  });
+});
+
 describe('reopenRoom', () => {
   const players: GuestInfo[] = [
     { playerId: 'guest-1-1', name: 'Ida', avatar: '🦋', deviceId: 'dev-1' },
     { playerId: 'guest-2-1', name: 'Ido' },
   ];
 
-  async function reopen(code = 'ABCD'): Promise<{ room: HostRoom; peer: FakePeer }> {
-    const room = await reopenRoom(code, players);
+  async function reopen(
+    code = 'ABCD',
+    options?: { isLobby?: boolean },
+  ): Promise<{ room: HostRoom; peer: FakePeer }> {
+    const room = await reopenRoom(code, players, options);
     const peer = FakePeer.last();
     peer.emit('open');
     await flush();
     return { room, peer };
   }
+
+  it('waits for every player after a host reload, and 20 s for the rest once one is back', async () => {
+    const { room, peer } = await reopen();
+    vi.advanceTimersByTime(60_000);
+    expect(room.presentIds()).toEqual(['guest-1-1', 'guest-2-1']);
+    const ida = connectAndHello(peer, 'Ida', { deviceId: 'dev-1' });
+    passWithPings(ABSENT_AFTER_MS - 1000, ida.conn);
+    expect(room.presentIds()).toEqual(['guest-1-1', 'guest-2-1']);
+    passWithPings(1000, ida.conn);
+    expect(room.presentIds()).toEqual(['guest-1-1']);
+  });
+
+  it('reopens a lobby unlocked: its phones hold away seats and new ones can join', async () => {
+    const { room, peer } = await reopen('ABCD', { isLobby: true });
+    expect(room.guests()).toEqual(players.map((p) => ({ ...p, isAway: true })));
+    const ida = connectAndHello(peer, 'Ida', { deviceId: 'dev-1' });
+    const bo = connectAndHello(peer, 'Bo');
+    expect(ida.playerId).toBe('guest-1-1');
+    expect(room.guests().map((g) => [g.name, g.isAway])).toEqual([
+      ['Ida', undefined],
+      ['Ido', true],
+      ['Bo', undefined],
+    ]);
+    expect(bo.playerId).not.toBe('');
+    room.lock();
+    expect(connectAndHello(peer, 'Mallory').conn.sent).toEqual([{ type: 'busy' }]);
+  });
+
+  it('never hands a new phone the id of a seat that is already there', async () => {
+    // The page's seat counter starts over, and the clock part can repeat.
+    vi.setSystemTime(1_700_000_000_000);
+    const taken = `guest-1-${String(1_700_000_000_000 % 100000)}`;
+    const room = await reopenRoom('ABCD', [{ playerId: taken, name: 'Ida' }], { isLobby: true });
+    const peer = FakePeer.last();
+    peer.emit('open');
+    await flush();
+    const bo = connectAndHello(peer, 'Bo');
+    expect(bo.playerId).not.toBe(taken);
+    expect(room.guests().map((g) => g.name)).toEqual(['Ida', 'Bo']);
+  });
 
   it('reopens under the normalized code with a locked, empty seat per known player', async () => {
     const room = await reopenRoom(' ab cd ', players);

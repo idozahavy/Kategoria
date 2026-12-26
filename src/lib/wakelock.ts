@@ -9,11 +9,22 @@
 
 /** Who wants the screen on (the hosted room, a joined phone); off once nobody does. */
 const holders = new Set<string>();
+/** Holders that want it for a limited time only, and the timer that ends it. */
+const limits = new Map<string, ReturnType<typeof setTimeout>>();
 let sentinel: WakeLockSentinel | null = null;
 let isRequesting = false;
 let isListening = false;
 
-export function keepScreenOn(holder: string, isOn: boolean): void {
+/** `maxMs`: let the screen sleep after this long anyway (a phone left on the final scores). */
+export function keepScreenOn(holder: string, isOn: boolean, maxMs?: number): void {
+  clearTimeout(limits.get(holder));
+  limits.delete(holder);
+  if (isOn && maxMs !== undefined) {
+    const limit = setTimeout(() => {
+      keepScreenOn(holder, false);
+    }, maxMs);
+    limits.set(holder, limit);
+  }
   if (isOn) holders.add(holder);
   else holders.delete(holder);
   if (holders.size > 0) {

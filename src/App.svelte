@@ -5,17 +5,13 @@
   import { loadGame } from './lib/db';
   import { screenForGame } from './lib/game';
   import { readGuestSeat } from './lib/guestsession';
+  import { reopenGameRoom } from './lib/hosting';
   import { pack, persistLanguage, t, uiLanguage } from './lib/i18n';
-  import {
-    getActiveRoom,
-    onActiveRoomStatus,
-    reopenRoom,
-    type RoomStatus,
-    setActiveRoom,
-  } from './lib/p2p';
-  import { persistActiveGame, readActiveGameId } from './lib/session';
-  import { game, screen } from './lib/stores';
-  import { persistTheme, theme } from './lib/theme';
+  import { readSavedLobby } from './lib/lobby';
+  import { getActiveRoom, onActiveRoomStatus, type RoomStatus } from './lib/p2p';
+  import { isWorthRestoring, persistActiveGame, readActiveGameId } from './lib/session';
+  import { game, hasSaveProblem, screen } from './lib/stores';
+  import { theme } from './lib/theme';
   import Button from './lib/ui/Button.svelte';
   import Modal from './lib/ui/Modal.svelte';
   import { keepScreenOn } from './lib/wakelock';
@@ -48,10 +44,9 @@
     if (screenTrackingReady) trackScreen($screen);
   });
 
-  // Apply + remember the theme (tokens switch on [data-theme="dark"]).
+  // Apply the theme (tokens switch on [data-theme="dark"]).
   $effect(() => {
     document.documentElement.dataset.theme = $theme;
-    persistTheme($theme);
   });
 
   // Hosting a phones-join game, this screen is the shared "TV" — scale it up
@@ -71,44 +66,38 @@
     screen.set('home'); // Home closes the room; the game itself stays resumable
   }
 
-  // Captured before the persist effect below first runs (it clears the record
-  // while the screen is still 'home').
   const restoreGameId = readActiveGameId();
+  /**
+   * The saved game is loading and its room reopening, which can take seconds.
+   * Until that settles the record stays: a second reload must find it too.
+   */
+  let isRestoring = $state(restoreGameId !== null);
 
   // Remember which game is on screen, so a reload lands back in it.
   $effect(() => {
-    persistActiveGame($screen, $game);
+    if (!isRestoring) persistActiveGame($screen, $game);
+  });
+
+  /** The player went somewhere while the restore was still under way: it is off. */
+  let hasLeftLanding = false;
+  $effect(() => {
+    if ($screen !== 'home') hasLeftLanding = true;
   });
 
   /** Reload/tab-restore mid-game: load the save and jump back to its screen. */
   async function restoreActiveGame(id: string): Promise<void> {
+    const isStillWanted = (): boolean => !hasLeftLanding;
     try {
       const loaded = await loadGame(id);
-      // Bail if the game is gone/over, or the player already navigated away.
-      if (!loaded || loaded.status === 'finished' || $screen !== 'home') return;
-      if (loaded.settings.isRemote === true && loaded.settings.roomCode !== undefined) {
-        try {
-          setActiveRoom(
-            await reopenRoom(
-              loaded.settings.roomCode,
-              loaded.players.map((p) => ({
-                playerId: p.id,
-                name: p.name,
-                avatar: p.avatar,
-                deviceId: p.deviceId,
-              })),
-            ),
-          );
-        } catch {
-          // Room couldn't be reopened — the host can still end the round alone.
-        }
-      }
-      if ($screen !== 'home') return; // navigated away while the room reopened
+      if (!loaded || !isWorthRestoring(loaded) || !isStillWanted()) return;
+      if (!(await reopenGameRoom(loaded, isStillWanted))) return;
       game.set(loaded);
       screen.set(screenForGame(loaded));
-    } catch {
+    } catch (error) {
       // Storage failed — stay on the home screen.
+      console.error('Restoring the game on screen failed', error);
     } finally {
+      isRestoring = false;
       // Whichever way the restore ended, the landing screen is now final.
       screenTrackingReady = true;
     }
@@ -121,16 +110,21 @@
   onMount(() => {
     // Opened from a scanned QR code (?join=CODE) — jump straight to joining.
     // A tab still seated in a phones-join room rejoins it; that beats a saved
-    // hosted game, which belongs to whichever tab hosted it.
+    // hosted game, which belongs to whichever tab hosted it. A tab that was
+    // hosting a lobby goes back to it (the setup screen reopens the room).
     let restorePending = false;
     if (new URLSearchParams(location.search).get('join') !== null) screen.set('join');
     else if (readGuestSeat() !== null) screen.set('join');
+    else if (readSavedLobby() !== null) screen.set('new-game');
     else if (restoreGameId !== null) {
       restorePending = true;
       void restoreActiveGame(restoreGameId);
     }
-    // A pending restore arms screen tracking itself once it settles.
-    if (!restorePending) screenTrackingReady = true;
+    // A pending restore does both itself once it settles.
+    if (!restorePending) {
+      isRestoring = false;
+      screenTrackingReady = true;
+    }
     history.pushState({ inApp: true }, '');
     const onPop = (): void => {
       history.pushState({ inApp: true }, '');
@@ -156,7 +150,10 @@
 
 <main class="shell" class:tv={tvMode}>
   {#if roomStatus === 'offline'}
-    <p class="room-banner" role="status">📶 {$t('room.offline')}</p>
+    <p class="status-banner room-banner" role="status">📶 {$t('room.offline')}</p>
+  {/if}
+  {#if $hasSaveProblem}
+    <p class="status-banner" role="status">⚠️ {$t('save.failed')}</p>
   {/if}
   {#if $screen === 'home'}
     <Home />
@@ -192,7 +189,7 @@
 </Modal>
 
 <style>
-  .room-banner {
+  .status-banner {
     background: var(--color-warning);
     color: var(--color-on-warning);
     border-radius: var(--radius-md);

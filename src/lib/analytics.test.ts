@@ -171,6 +171,75 @@ describe('trackScreen / trackEvent', () => {
     expect(calls).toHaveLength(20);
   });
 
+  describe('while offline', () => {
+    /** A ready tracker on a page whose network the test switches off and on. */
+    async function readyPage(): Promise<{
+      calls: string[];
+      setOnline: (isOnline: boolean) => void;
+      trackEvent: typeof import('./analytics').trackEvent;
+    }> {
+      vi.stubEnv('VITE_UMAMI_WEBSITE_ID', 'site-1');
+      vi.stubEnv('DEV', false);
+      const calls: string[] = [];
+      const win = Object.assign(new EventTarget(), {
+        umami: { track: (name: string) => calls.push(name) },
+      });
+      vi.stubGlobal('window', win);
+      const { scripts } = stubDom();
+      const { initAnalytics, trackEvent } = await loadAnalytics();
+      initAnalytics();
+      scripts[0]?.onload?.();
+      return {
+        calls,
+        trackEvent,
+        setOnline: (isOnline) => {
+          vi.stubGlobal('navigator', { onLine: isOnline });
+          if (isOnline) win.dispatchEvent(new Event('online'));
+        },
+      };
+    }
+
+    it('holds events and sends each once, in order, when the network is back', async () => {
+      const { calls, setOnline, trackEvent } = await readyPage();
+      setOnline(false);
+      trackEvent('room_join_fail');
+      trackEvent('link_gave_up');
+      expect(calls).toEqual([]);
+      setOnline(true);
+      expect(calls).toEqual(['room_join_fail', 'link_gave_up']);
+      setOnline(true);
+      trackEvent('room_join');
+      expect(calls).toEqual(['room_join_fail', 'link_gave_up', 'room_join']);
+    });
+
+    it('holds no more than the queue allows', async () => {
+      const { calls, setOnline, trackEvent } = await readyPage();
+      setOnline(false);
+      for (let i = 0; i < 30; i += 1) trackEvent('round_end');
+      setOnline(true);
+      expect(calls).toHaveLength(20);
+    });
+
+    it('survives a tracker that throws while the held events go out', async () => {
+      const { setOnline, trackEvent } = await readyPage();
+      setOnline(false);
+      trackEvent('room_join_fail');
+      vi.stubGlobal('window', {
+        umami: {
+          track: () => {
+            throw new Error('boom');
+          },
+        },
+      });
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      vi.stubGlobal('navigator', { onLine: true });
+      expect(() => {
+        trackEvent('link_back');
+      }).not.toThrow();
+      expect(error).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('is a silent no-op before init and without a window', async () => {
     const { trackEvent, trackScreen } = await loadAnalytics();
     expect(() => {

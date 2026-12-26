@@ -14,7 +14,7 @@
 // (Node >= 22 for the global WebSocket). Set CAPTURE_BROWSER to pick a binary.
 // Attaches to the dev server on :5180 or starts `npm run dev:lan`.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -116,6 +116,12 @@ async function isUp(url) {
   }
 }
 
+/** Stops the dev server this run started; on Windows the shell's child outlives a plain kill. */
+function stopServer(child) {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f']);
+  else child.kill();
+}
+
 /** The dev server, attached if running, else started (and stopped at the end). */
 async function ensureServer() {
   if (await isUp(DEV_URL)) return null;
@@ -124,7 +130,7 @@ async function ensureServer() {
     if (await isUp(DEV_URL)) return child;
     await sleep(500);
   }
-  child.kill();
+  stopServer(child);
   throw new Error(`dev server did not come up on ${DEV_URL}`);
 }
 
@@ -406,7 +412,7 @@ try {
 } finally {
   browser?.ws.close();
   browser?.proc.kill();
-  server?.kill();
+  if (server) stopServer(server);
   if (browser) {
     await sleep(300);
     rmSync(browser.profile, { recursive: true, force: true, maxRetries: 5 });

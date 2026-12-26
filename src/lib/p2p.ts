@@ -59,8 +59,18 @@ export function wireAvatar(avatar: string | undefined): { avatar?: string } {
 
 export type GuestMessage =
   | { type: 'hello'; name: string; avatar?: string; deviceId?: string }
-  | { type: 'answers'; roundIndex: number; answers: Record<string, string> }
+  | {
+      type: 'answers';
+      /** The game these words belong to: a rematch reuses the round indexes. Absent from old builds. */
+      gameId?: string;
+      roundIndex: number;
+      answers: Record<string, string>;
+    }
+  /** The words typed so far, in case the phone is gone when the round ends. Not a submission. */
+  | { type: 'draft'; gameId?: string; roundIndex: number; answers: Record<string, string> }
   | { type: 'vote'; voteId: string; choice: VoteChoice }
+  /** The player tapped Leave (a dropped phone can't say so). Handled inside the room layer. */
+  | { type: 'bye' }
   /** Heartbeat — a closed tab or dead network rarely closes the connection promptly. */
   | { type: 'ping' };
 
@@ -70,10 +80,15 @@ export type HostMessage =
   | { type: 'busy' }
   | {
       type: 'round';
+      /** Tells a replayed round from the same index in the next game. Absent from old builds. */
+      gameId?: string;
       roundIndex: number;
       roundCount: number;
       letter: string;
-      /** Seconds left when sent (a mid-round replay sends less than the full timer). */
+      /**
+       * Seconds left when sent (a mid-round replay sends less than the full
+       * timer); 0 means time is up, send the words now. null = no timer.
+       */
       seconds: number | null;
       /** The turn's full length, for the draining timer bar. */
       totalSeconds: number | null;
@@ -106,7 +121,9 @@ export type HostMessage =
   /** Heartbeat — lets a phone notice a host that went away without closing the connection. */
   | { type: 'ping' }
   /** The round is ending (time's up, or the host finished it): send the words typed so far. */
-  | { type: 'stop'; roundIndex: number };
+  | { type: 'stop'; roundIndex: number }
+  /** The round is over and its words are being checked: nothing left to type or send. */
+  | { type: 'closed'; roundIndex: number };
 
 /**
  * 'offline' while the broker doesn't have the room: phones already in keep
@@ -120,10 +137,15 @@ export interface GuestInfo {
   avatar?: string;
   /** The guest browser's stable key — lets the same device reclaim its seat. */
   deviceId?: string;
+  /** A lobby seat whose phone dropped; it is kept for LOBBY_AWAY_MS. Left out otherwise. */
+  isAway?: boolean;
 }
 
-/** 'started': the room exists but is locked, and this phone has no seat in it. */
-type JoinFailure = 'not-found' | 'started' | 'network';
+/**
+ * 'started': the room exists but is locked, and this phone has no seat in it.
+ * 'aborted': the caller's signal ended the attempt.
+ */
+type JoinFailure = 'not-found' | 'started' | 'network' | 'aborted';
 
 /** Peer-id namespace; the 4-letter code is the only part players type. */
 const PEER_PREFIX = 'kidcategories-v1-';
@@ -137,6 +159,7 @@ export const MAX_ANSWER_LENGTH = 40;
 const MAX_ANSWER_ENTRIES = 50;
 const MAX_CATEGORY_ID_LENGTH = 64;
 const MAX_VOTE_ID_LENGTH = 64;
+const MAX_GAME_ID_LENGTH = 64;
 const JOIN_TIMEOUT_MS = 12000;
 /** Wait for the last outgoing message to flush before tearing the connection down. */
 const CLOSE_FLUSH_MS = 500;
@@ -149,8 +172,10 @@ const REGISTER_RETRY_MS = [1000, 2000, 4000, 5000];
 /** The last room this browser hosted and its broker token, as `CODE:token`. */
 const HOST_ROOM_KEY = 'categories-host-room';
 /**
- * Peer errors about the broker connection alone. A joined phone talks to the
- * host directly, so these don't end its game.
+ * Peer errors about the broker connection alone. A phone with an open link
+ * talks to the host directly, so these don't end its game. 'peer-unavailable'
+ * is one of them by then: the broker sends it for any late ICE candidate it
+ * couldn't hand over, long after the link itself came up.
  */
 const BROKER_ERROR_TYPES: ReadonlySet<string> = new Set([
   'network',
@@ -158,11 +183,25 @@ const BROKER_ERROR_TYPES: ReadonlySet<string> = new Set([
   'socket-error',
   'socket-closed',
   'disconnected',
+  'peer-unavailable',
 ]);
 /** Guests send a ping this often while in a room. */
 export const PING_INTERVAL_MS = 4000;
 /** A seat silent for longer than this (three missed pings) no longer counts as connected. */
 export const STALE_AFTER_MS = 12_000;
+/**
+ * How long a player who dropped still counts as present. A phone needs 12-16 s
+ * to notice a dead link by itself and a few more to get back in.
+ */
+export const ABSENT_AFTER_MS = 20_000;
+/** How long the lobby keeps the seat of a phone that dropped. */
+export const LOBBY_AWAY_MS = 5 * 60 * 1000;
+/**
+ * Abort reason for joinRoom's signal: this device still wants its seat (a
+ * fresh attempt follows, or the player only left the screen), so the host
+ * must not be told 'bye'.
+ */
+export const KEEP_SEAT = 'keep-seat';
 
 const DEVICE_ID_KEY = 'categories-device-id';
 const sessionDeviceId = newId();
@@ -251,6 +290,28 @@ function sanitizeAvatar(raw: unknown): string | undefined {
   return undefined;
 }
 
+/** An optional id: absent keys arrive as null over PeerJS, and old builds send none. */
+function isOptionalId(v: unknown): boolean {
+  return v === undefined || v === null || (typeof v === 'string' && v.length <= MAX_GAME_ID_LENGTH);
+}
+
+/** The bounded body shared by a submission and a draft. */
+function isAnswersPayload(m: Record<string, unknown>): boolean {
+  if (typeof m['roundIndex'] !== 'number' || !isOptionalId(m['gameId'])) return false;
+  const answers = m['answers'];
+  if (typeof answers !== 'object' || answers === null) return false;
+  const entries = Object.entries(answers);
+  return (
+    entries.length <= MAX_ANSWER_ENTRIES &&
+    entries.every(
+      ([categoryId, word]) =>
+        categoryId.length <= MAX_CATEGORY_ID_LENGTH &&
+        typeof word === 'string' &&
+        word.length <= MAX_ANSWER_LENGTH,
+    )
+  );
+}
+
 /** Exported for tests — the security boundary for everything guests send. */
 export function isGuestMessage(v: unknown): v is GuestMessage {
   if (typeof v !== 'object' || v === null) return false;
@@ -274,21 +335,7 @@ export function isGuestMessage(v: unknown): v is GuestMessage {
       (typeof deviceId === 'string' && deviceId.length <= MAX_DEVICE_ID_LENGTH)
     );
   }
-  if (m['type'] === 'answers') {
-    if (typeof m['roundIndex'] !== 'number') return false;
-    const answers = m['answers'];
-    if (typeof answers !== 'object' || answers === null) return false;
-    const entries = Object.entries(answers);
-    return (
-      entries.length <= MAX_ANSWER_ENTRIES &&
-      entries.every(
-        ([categoryId, word]) =>
-          categoryId.length <= MAX_CATEGORY_ID_LENGTH &&
-          typeof word === 'string' &&
-          word.length <= MAX_ANSWER_LENGTH,
-      )
-    );
-  }
+  if (m['type'] === 'answers' || m['type'] === 'draft') return isAnswersPayload(m);
   if (m['type'] === 'vote') {
     const voteId = m['voteId'];
     return (
@@ -298,7 +345,7 @@ export function isGuestMessage(v: unknown): v is GuestMessage {
       (m['choice'] === 'yes' || m['choice'] === 'no')
     );
   }
-  return m['type'] === 'ping';
+  return m['type'] === 'ping' || m['type'] === 'bye';
 }
 
 function isRoundCategory(v: unknown): v is RoundCategory {
@@ -359,6 +406,7 @@ export function isHostMessage(v: unknown): v is HostMessage {
       return true;
     case 'round':
       return (
+        isOptionalId(m['gameId']) &&
         typeof m['roundIndex'] === 'number' &&
         typeof m['roundCount'] === 'number' &&
         typeof m['letter'] === 'string' &&
@@ -400,6 +448,7 @@ export function isHostMessage(v: unknown): v is HostMessage {
     case 'ping':
       return true;
     case 'stop':
+    case 'closed':
       return typeof m['roundIndex'] === 'number';
     default:
       return false;
@@ -437,9 +486,12 @@ export function isIceServerArray(v: unknown): v is RTCIceServer[] {
  */
 let peerOptionsPromise: Promise<PeerJSOption> | null = null;
 let peerOptionsFetchedAt = 0;
+let hasTurn = false;
 
 /** Below the 2 h TTL minted by functions/turn-credentials.ts, with margin for a long room. */
 const TURN_CREDENTIALS_MAX_AGE_MS = 90 * 60 * 1000;
+/** Pauses before a hosted room asks again for credentials that didn't come; the last one repeats. */
+const TURN_RETRY_MS = [5000, 15_000, 60_000, 300_000];
 
 async function fetchPeerOptions(): Promise<PeerJSOption> {
   try {
@@ -482,10 +534,16 @@ function getPeerOptions(): Promise<PeerJSOption> {
     peerOptionsPromise = fetchPeerOptions().then((options) => {
       // A failure isn't remembered — the next room or join tries the endpoint again.
       if (options.config === undefined) peerOptionsPromise = null;
+      hasTurn = options.config !== undefined;
       return options;
     });
   }
   return peerOptionsPromise;
+}
+
+/** For the analytics: did the latest credentials lookup give a relay? */
+export function hasTurnServers(): boolean {
+  return hasTurn;
 }
 
 // ---------------------------------------------------------------------------
@@ -504,9 +562,18 @@ export interface HostRoom {
    * down can't drop the handler the next screen already installed.
    */
   onGuestMessage(cb: ((playerId: string, msg: GuestMessage) => void) | null): () => void;
-  /** Players whose device is connected and has been heard from recently. */
+  /** Players whose device is connected and has been heard from recently: right now. */
   connectedIds(): string[];
-  /** Stop accepting new joins (called when the game starts). */
+  /**
+   * Players to wait for: connected, or away for less than ABSENT_AFTER_MS. The
+   * away time doesn't run while no phone at all is connected (the host slept,
+   * reloaded or lost its network), and starts over for everyone when the first
+   * phone is back and when the room is back on the broker.
+   */
+  presentIds(): string[];
+  /** Lobby only: take a player whose phone is away off the list. */
+  removeSeat(playerId: string): void;
+  /** Stop accepting new joins (called when the game starts). Away seats stay, as players. */
   lock(): void;
   /** Whether new and returning phones can reach the room right now. */
   status(): RoomStatus;
@@ -562,19 +629,34 @@ function openPeer(PeerCtor: typeof Peer, id: string, options: PeerJSOption): Pro
 
 /** Open a room on the public broker; retries with a fresh code on collision. */
 export async function createRoom(attempts = 3): Promise<HostRoom> {
-  const [options, PeerCtor] = await Promise.all([getPeerOptions(), loadPeer()]);
+  const startedAt = Date.now();
+  const report = (): { ms: number; turn: boolean } => ({
+    ms: Math.round(Date.now() - startedAt),
+    turn: hasTurnServers(),
+  });
+  let PeerCtor: typeof Peer;
+  let options: PeerJSOption;
+  try {
+    [options, PeerCtor] = await Promise.all([getPeerOptions(), loadPeer()]);
+  } catch (e) {
+    trackEvent('room_create_fail', { reason: 'load', ...report() });
+    throw e;
+  }
   for (let left = attempts; ; left--) {
     const code = makeRoomCode();
     const token = roomToken(code, true);
+    let peer: Peer;
     try {
-      const peer = await openPeer(PeerCtor, roomPeerId(code), { ...options, token });
-      trackEvent('room_create');
-      return buildHostRoom({ code, token, options, PeerCtor, peer });
+      peer = await openPeer(PeerCtor, roomPeerId(code), { ...options, token });
     } catch (e) {
-      if (!(e instanceof Error && e.message === 'unavailable-id') || left <= 1) {
-        throw new Error('network');
-      }
+      // openPeer rejects with the broker's error type, or 'timeout'.
+      const reason = e instanceof Error ? e.message : 'network';
+      if (reason === 'unavailable-id' && left > 1) continue;
+      trackEvent('room_create_fail', { reason, ...report() });
+      throw new Error('network');
     }
+    trackEvent('room_create', report());
+    return buildHostRoom({ code, token, options, PeerCtor, peer });
   }
 }
 
@@ -582,11 +664,17 @@ export async function createRoom(attempts = 3): Promise<HostRoom> {
  * Re-register a room under its original code after the host page reloaded.
  * The room starts locked with an empty (disconnected) seat per known player,
  * so guests rejoin their seats by name exactly like a dropped-connection
- * reconnect. Resolves at once with the room 'offline'; it turns 'online' when
- * the broker gives the id back — right away with this browser's saved token,
- * otherwise once the broker drops the old page (it keeps trying until then).
+ * reconnect. With `isLobby` the game hasn't started: the room is open to new
+ * phones and the known ones hold away seats. Resolves at once with the room
+ * 'offline'; it turns 'online' when the broker gives the id back — right away
+ * with this browser's saved token, otherwise once the broker drops the old
+ * page (it keeps trying until then).
  */
-export async function reopenRoom(code: string, players: GuestInfo[]): Promise<HostRoom> {
+export async function reopenRoom(
+  code: string,
+  players: GuestInfo[],
+  { isLobby = false }: { isLobby?: boolean } = {},
+): Promise<HostRoom> {
   const [options, PeerCtor] = await Promise.all([getPeerOptions(), loadPeer()]);
   const normalized = normalizeRoomCode(code);
   return buildHostRoom({
@@ -596,6 +684,7 @@ export async function reopenRoom(code: string, players: GuestInfo[]): Promise<Ho
     PeerCtor,
     peer: null,
     seed: players,
+    isLobby,
   });
 }
 
@@ -609,41 +698,77 @@ interface RoomLink {
   peer: Peer | null;
   /** Reopened room: the players who already have a seat. */
   seed?: GuestInfo[];
+  /** Reopened room: the game hasn't started, so new phones may still join. */
+  isLobby?: boolean;
 }
 
 function buildHostRoom(link: RoomLink): HostRoom {
   const { code, seed } = link;
   interface Seat {
-    /** null while the guest is disconnected (kept for reconnects after lock). */
+    /** null while the guest is disconnected (its seat is kept for its return). */
     conn: DataConnection | null;
     name: string;
     avatar?: string;
     deviceId?: string;
     /** Epoch ms of the last message on the live connection — pings keep it fresh. */
     lastSeenAt: number;
+    /** Epoch ms since when `conn` is null. */
+    droppedAt: number;
+    /** The player tapped Leave: nobody waits for this seat, but it can be taken up again. */
+    hasLeft: boolean;
   }
   const seats = new Map<string, Seat>();
-  let locked = false;
-  if (seed) {
-    // Reopened room: every player already has a seat, waiting for its guest.
-    for (const p of seed) {
-      seats.set(p.playerId, {
-        conn: null,
-        name: p.name,
-        avatar: p.avatar,
-        deviceId: p.deviceId,
-        lastSeenAt: 0,
-      });
-    }
-    locked = true;
+  // A reopened room starts with a seat per known player, waiting for its guest.
+  for (const p of seed ?? []) {
+    seats.set(p.playerId, {
+      conn: null,
+      name: p.name,
+      avatar: p.avatar,
+      deviceId: p.deviceId,
+      lastSeenAt: 0,
+      droppedAt: Date.now(),
+      hasLeft: false,
+    });
   }
+  let locked = seed !== undefined && link.isLobby !== true;
   let guestsChangeCb: ((guests: GuestInfo[]) => void) | null = null;
   let guestMessageCb: ((playerId: string, msg: GuestMessage) => void) | null = null;
   let seatCounter = 0;
   // Replayed to reconnecting guests so they land on the current screen: the
-  // latest of round / vote / results / scores.
+  // latest of round / closed / vote / results / scores.
   let lastScreen: HostMessage | null = null;
   let lastRoundAt = 0;
+  /** The round on `lastScreen` was told to stop: a phone coming back must send at once. */
+  let lastStop: Extract<HostMessage, { type: 'stop' }> | null = null;
+
+  const isConnected = (s: Seat): boolean =>
+    s.conn !== null && Date.now() - s.lastSeenAt <= STALE_AFTER_MS;
+
+  // --- Who to wait for ---------------------------------------------------
+  // A phone that blinks out gets ABSENT_AFTER_MS to come back before the game
+  // goes on without it. When every phone is gone the trouble is the host's
+  // (asleep, reloaded, offline), so nobody's time runs; it starts over once
+  // phones can reach the room again.
+  let awayClockAt = 0;
+
+  /** Call before counting a phone as heard from: is it the first one back? */
+  const restartAwayClockIfAlone = (): void => {
+    if (![...seats.values()].some(isConnected)) awayClockAt = Date.now();
+  };
+
+  /** Epoch ms when this seat stopped being connected: its close, or when its silence got too long. */
+  const awaySince = (s: Seat): number =>
+    s.conn === null ? s.droppedAt : s.lastSeenAt + STALE_AFTER_MS;
+
+  const presentIds = (): string[] => {
+    const isAnyoneHere = [...seats.values()].some(isConnected);
+    const isPresent = (s: Seat): boolean => {
+      if (isConnected(s)) return true;
+      if (s.hasLeft) return false;
+      return !isAnyoneHere || Date.now() - Math.max(awaySince(s), awayClockAt) < ABSENT_AFTER_MS;
+    };
+    return [...seats.entries()].filter(([, s]) => isPresent(s)).map(([playerId]) => playerId);
+  };
 
   const guests = (): GuestInfo[] =>
     [...seats.entries()].map(([playerId, s]) => ({
@@ -651,27 +776,40 @@ function buildHostRoom(link: RoomLink): HostRoom {
       name: s.name,
       avatar: s.avatar,
       deviceId: s.deviceId,
+      ...(!locked && s.conn === null ? { isAway: true } : {}),
     }));
 
   const broadcast = (msg: HostMessage): void => {
     if (msg.type === 'round') lastRoundAt = Date.now();
     if (
       msg.type === 'round' ||
+      msg.type === 'closed' ||
       msg.type === 'vote' ||
       msg.type === 'results' ||
       msg.type === 'scores'
     ) {
       lastScreen = msg;
+      lastStop = null;
+    }
+    if (msg.type === 'stop' && lastScreen?.type === 'round') {
+      if (lastScreen.roundIndex === msg.roundIndex) lastStop = msg;
     }
     for (const s of seats.values()) if (s.conn) void s.conn.send(msg);
   };
 
-  /** The saved screen message; a round's timer is reduced by the time already spent. */
-  const replayScreen = (): HostMessage | null => {
-    if (!lastScreen) return null;
-    if (lastScreen.type !== 'round' || lastScreen.seconds === null) return lastScreen;
+  /**
+   * What puts a returning phone on the current screen. A round's timer is
+   * reduced by the time already spent. A round already told to stop goes out
+   * with no time left, then the 'stop' itself: builds from before seconds 0
+   * meant "send now" read it as "no timer", but they do obey the stop.
+   */
+  const replayMessages = (): HostMessage[] => {
+    if (!lastScreen) return [];
+    if (lastScreen.type !== 'round') return [lastScreen];
+    if (lastStop) return [{ ...lastScreen, seconds: 0 }, lastStop];
+    if (lastScreen.seconds === null) return [lastScreen];
     const elapsed = Math.floor((Date.now() - lastRoundAt) / 1000);
-    return { ...lastScreen, seconds: Math.max(lastScreen.seconds - elapsed, 0) };
+    return [{ ...lastScreen, seconds: Math.max(lastScreen.seconds - elapsed, 0) }];
   };
 
   const notifyRoster = (): void => {
@@ -696,20 +834,32 @@ function buildHostRoom(link: RoomLink): HostRoom {
   const onConnection = (conn: DataConnection): void => {
     let seatId: string | null = null;
 
+    /** The link is gone; the seat stays so the player can come back, in the lobby too. */
+    const dropped = (): void => {
+      if (!seatId) return;
+      const seat = seats.get(seatId);
+      if (!seat || seat.conn !== conn) return; // superseded by a reconnect
+      // A link that had gone silent stopped being connected before it closed.
+      seat.droppedAt = Math.min(Date.now(), awaySince(seat));
+      seat.conn = null;
+      if (!locked) notifyRoster();
+    };
+
     /** Hand an existing seat to this (re)connection, superseding a stale one. */
     const reclaimSeat = (playerId: string, seat: Seat): void => {
+      restartAwayClockIfAlone();
       // Reassign before closing: the stale conn's close handler bails once the
       // seat no longer points at it, so it can't drop the reclaimed seat.
       const stale = seat.conn;
       seat.conn = conn;
       seat.lastSeenAt = Date.now();
+      seat.hasLeft = false;
       stale?.close();
       seatId = playerId;
       void conn.send({ type: 'welcome', playerId } satisfies HostMessage);
       if (locked) {
         void conn.send({ type: 'roster', names: guests().map((g) => g.name) });
-        const current = replayScreen();
-        if (current) void conn.send(current);
+        for (const msg of replayMessages()) void conn.send(msg);
       } else {
         notifyRoster();
       }
@@ -723,49 +873,59 @@ function buildHostRoom(link: RoomLink): HostRoom {
         const deviceId =
           typeof data.deviceId === 'string' && data.deviceId !== '' ? data.deviceId : undefined;
         // A returning device reclaims its own seat — lobby or mid-game — even
-        // when its old connection is still lingering as a zombie.
+        // when its old connection is still lingering as a zombie. A device
+        // that lost its id is matched by name, but a name alone may only fill
+        // an EMPTY seat: taking over a live one needs the seat's own deviceId,
+        // or anyone with the code and a player's name could kick that player
+        // out. Mid-game a link gone silent counts as empty too, or a player
+        // would be told "already started" until it finally closed.
         const byDevice = deviceId
           ? [...seats.entries()].find(([, s]) => s.deviceId === deviceId)
           : undefined;
-        if (byDevice) {
-          const [playerId, seat] = byDevice;
-          if (!locked) {
-            // Still in the lobby: honor the latest name/avatar the guest picked.
+        const known =
+          byDevice ??
+          [...seats.entries()].find(
+            ([, s]) =>
+              s.name.toLocaleLowerCase() === wanted.toLocaleLowerCase() &&
+              (locked ? !isConnected(s) : s.conn === null),
+          );
+        if (known) {
+          const [playerId, seat] = known;
+          if (locked) {
+            seat.deviceId ??= deviceId; // future drops match by device
+          } else {
+            // Still in the lobby: honor the latest name/avatar the guest
+            // picked, and the seat belongs to the device sitting in it.
             seat.name = uniqueName(wanted, playerId);
             seat.avatar = sanitizeAvatar(data.avatar) ?? seat.avatar;
+            seat.deviceId = deviceId ?? seat.deviceId;
           }
           reclaimSeat(playerId, seat);
           return;
         }
         if (locked) {
-          // After lock, only a known player may come back (reload / dropped
-          // connection) — matched by name for devices that lost their id. A
-          // name alone may only fill an EMPTY seat: taking over a live one
-          // needs the seat's own deviceId, or anyone with the code and a
-          // player's name could kick that player out mid-game.
-          const existing = [...seats.entries()].find(
-            ([, s]) => s.name.toLocaleLowerCase() === wanted.toLocaleLowerCase(),
-          );
-          if (!existing || existing[1].conn !== null) {
-            void conn.send({ type: 'busy' } satisfies HostMessage);
-            setTimeout(() => {
-              conn.close();
-            }, CLOSE_FLUSH_MS);
-            return;
-          }
-          const [playerId, seat] = existing;
-          seat.deviceId ??= deviceId; // future drops match by device
-          reclaimSeat(playerId, seat);
+          // After lock, only a known player may come back.
+          void conn.send({ type: 'busy' } satisfies HostMessage);
+          setTimeout(() => {
+            conn.close();
+          }, CLOSE_FLUSH_MS);
           return;
         }
-        seatCounter += 1;
-        const playerId = `guest-${String(seatCounter)}-${String(Date.now() % 100000)}`;
+        let playerId: string;
+        do {
+          // The counter starts over with the page: a reopened lobby already has seats.
+          seatCounter += 1;
+          playerId = `guest-${String(seatCounter)}-${String(Date.now() % 100000)}`;
+        } while (seats.has(playerId));
+        restartAwayClockIfAlone();
         seats.set(playerId, {
           conn,
           name: uniqueName(wanted),
           avatar: sanitizeAvatar(data.avatar),
           deviceId,
           lastSeenAt: Date.now(),
+          droppedAt: 0,
+          hasLeft: false,
         });
         seatId = playerId;
         void conn.send({ type: 'welcome', playerId } satisfies HostMessage);
@@ -775,21 +935,25 @@ function buildHostRoom(link: RoomLink): HostRoom {
       if (!seatId) return;
       const seat = seats.get(seatId);
       if (!seat || seat.conn !== conn) return;
+      if (data.type === 'bye') {
+        // Leaving on purpose: a lobby seat goes, a player's seat stays (they
+        // may change their mind) but nobody waits for it.
+        if (locked) {
+          dropped();
+          seat.hasLeft = true;
+        } else {
+          seats.delete(seatId);
+          notifyRoster();
+        }
+        conn.close();
+        return;
+      }
+      restartAwayClockIfAlone();
       seat.lastSeenAt = Date.now();
       if (data.type === 'ping') return; // liveness only — nothing for the screens
       guestMessageCb?.(seatId, data);
     });
 
-    const dropped = (): void => {
-      if (!seatId) return;
-      const seat = seats.get(seatId);
-      if (!seat || seat.conn !== conn) return; // superseded by a reconnect
-      if (locked) {
-        seat.conn = null; // keep the seat so the player can come back
-      } else if (seats.delete(seatId)) {
-        notifyRoster(); // in the lobby, leaving really means leaving
-      }
-    };
     conn.on('close', dropped);
     conn.on('error', dropped);
   };
@@ -809,9 +973,22 @@ function buildHostRoom(link: RoomLink): HostRoom {
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let registerTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** When the broker dropped this room; null while it is on, or was never on yet. */
+  let droppedOffAt: number | null = null;
+
   const setStatus = (next: RoomStatus): void => {
     if (status === next) return;
     status = next;
+    if (next === 'online') {
+      // No phone could come back while the room was off the broker.
+      awayClockAt = Date.now();
+      if (droppedOffAt !== null && !isClosed) {
+        trackEvent('room_back', { ms: Math.round(Date.now() - droppedOffAt) });
+      }
+      droppedOffAt = null;
+    } else {
+      droppedOffAt = Date.now();
+    }
     statusCb?.(next);
   };
 
@@ -830,8 +1007,43 @@ function buildHostRoom(link: RoomLink): HostRoom {
     }, delay);
   };
 
+  // --- Fresh relay credentials ---------------------------------------------
+  // PeerJS reads the peer's ICE config for each new connection, so a phone
+  // joining or coming back late in a long evening needs credentials that still
+  // work, and one failed lookup must not leave the room without a relay.
+  let options = link.options;
+  let iceFailures = 0;
+  let isFetchingIce = false;
+
+  /** When to ask for credentials again, by the clock: a slept page's timers run late. */
+  const nextIceFetchAt = (): number => {
+    if (iceFailures === 0) return peerOptionsFetchedAt + TURN_CREDENTIALS_MAX_AGE_MS + 1;
+    return Date.now() + (TURN_RETRY_MS[Math.min(iceFailures, TURN_RETRY_MS.length) - 1] ?? 0);
+  };
+
+  /** Hand the peer the credentials for the connections it makes from now on. */
+  const applyIce = (p: Peer): void => {
+    if (options.config !== undefined) p.options.config = options.config;
+  };
+
+  if (options.config === undefined) iceFailures = 1;
+  let iceFetchAt = nextIceFetchAt();
+
+  const refreshIce = async (): Promise<void> => {
+    if (isClosed || isFetchingIce || Date.now() < iceFetchAt) return;
+    isFetchingIce = true;
+    const fresh = await getPeerOptions();
+    isFetchingIce = false;
+    iceFailures = fresh.config === undefined ? iceFailures + 1 : 0;
+    iceFetchAt = nextIceFetchAt();
+    if (fresh.config === undefined) return; // whatever the peer has now may still work
+    options = fresh;
+    if (peer) applyIce(peer);
+  };
+
   const adopt = (p: Peer): void => {
     peer = p;
+    applyIce(p);
     p.on('connection', onConnection);
     p.on('open', () => {
       // Back on the broker after a drop.
@@ -867,7 +1079,7 @@ function buildHostRoom(link: RoomLink): HostRoom {
     }
     // Reopened after a reload: a fresh peer per attempt, since the broker
     // destroys one whose id it still holds for the old page.
-    void openPeer(link.PeerCtor, roomPeerId(code), { ...link.options, token: link.token }).then(
+    void openPeer(link.PeerCtor, roomPeerId(code), { ...options, token: link.token }).then(
       (p) => {
         isRegistering = false;
         if (isClosed) p.destroy();
@@ -882,6 +1094,8 @@ function buildHostRoom(link: RoomLink): HostRoom {
 
   /** The page is back in view or the network returned: try now instead of waiting. */
   const registerNow = (): void => {
+    if (iceFailures > 0) iceFetchAt = 0;
+    void refreshIce();
     if (isClosed || status === 'online') return;
     if (retryTimer !== null) clearTimeout(retryTimer);
     retryTimer = null;
@@ -899,9 +1113,21 @@ function buildHostRoom(link: RoomLink): HostRoom {
   if (link.peer) adopt(link.peer);
   else register();
 
+  /** Lobby seats whose phone has been away too long go, or they'd become absent players. */
+  const dropLongAwaySeats = (): void => {
+    if (locked) return;
+    const expired = [...seats.entries()].filter(
+      ([, s]) => s.conn === null && Date.now() - s.droppedAt >= LOBBY_AWAY_MS,
+    );
+    for (const [playerId] of expired) seats.delete(playerId);
+    if (expired.length > 0) notifyRoster();
+  };
+
   // Heartbeat to every phone, so a phone can tell a host that went away from a quiet game.
   const pingTimer = setInterval(() => {
     for (const s of seats.values()) if (s.conn) void s.conn.send({ type: 'ping' });
+    dropLongAwaySeats();
+    void refreshIce();
   }, PING_INTERVAL_MS);
 
   return {
@@ -921,11 +1147,14 @@ function buildHostRoom(link: RoomLink): HostRoom {
         if (guestMessageCb === cb) guestMessageCb = null;
       };
     },
-    connectedIds: () => {
-      const now = Date.now();
-      return [...seats.entries()]
-        .filter(([, s]) => s.conn !== null && now - s.lastSeenAt <= STALE_AFTER_MS)
-        .map(([playerId]) => playerId);
+    connectedIds: () =>
+      [...seats.entries()].filter(([, s]) => isConnected(s)).map(([playerId]) => playerId),
+    presentIds,
+    removeSeat: (playerId) => {
+      // A phone that came back just as the host tapped keeps its seat.
+      if (locked || seats.get(playerId)?.conn !== null) return;
+      seats.delete(playerId);
+      notifyRoster();
     },
     lock: () => {
       locked = true;
@@ -988,18 +1217,34 @@ export interface GuestSession {
   send(msg: GuestMessage): void;
   onMessage(cb: ((msg: HostMessage) => void) | null): void;
   onClose(cb: (() => void) | null): void;
+  /** Drop the link; the host keeps the seat for this device to come back to. */
   close(): void;
+  /** The player is leaving: tell the host, then drop the link. */
+  leave(): void;
 }
 
-/** Join a room by code; rejects with Error('not-found' | 'started' | 'network'). */
-export async function joinRoom(code: string, name: string, avatar?: string): Promise<GuestSession> {
+/**
+ * Join a room by code; rejects with Error('not-found' | 'started' | 'network'
+ * | 'aborted'). Aborting `signal` before the join is through tears the attempt
+ * down so no late welcome can seat a player who left; a host that may already
+ * have seated them is told 'bye', unless the abort reason is KEEP_SEAT.
+ */
+export async function joinRoom(
+  code: string,
+  name: string,
+  avatar?: string,
+  signal?: AbortSignal,
+): Promise<GuestSession> {
   const [options, PeerCtor, deviceId] = await Promise.all([
     getPeerOptions(),
     loadPeer(),
     deviceIdForThisTab(),
   ]);
+  if (signal?.aborted === true) throw new Error('aborted' satisfies JoinFailure);
   return new Promise((resolve, reject) => {
     const peer = new PeerCtor(options);
+    /** The open link to the host, once 'hello' went out over it. */
+    let greeted: DataConnection | null = null;
     let settled = false;
     let messageCb: ((msg: HostMessage) => void) | null = null;
     let closeCb: (() => void) | null = null;
@@ -1027,37 +1272,63 @@ export async function joinRoom(code: string, name: string, avatar?: string): Pro
       closeCb?.();
     };
 
-    const fail = (reason: JoinFailure): void => {
-      if (settled) return;
+    /** The attempt is over, one way or the other. */
+    const settle = (): void => {
       settled = true;
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (reason: JoinFailure): void => {
+      if (settled) return;
+      settle();
       peer.destroy();
       reject(new Error(reason));
     };
+
+    /** Say 'bye', and let it flush: destroying the peer cuts whatever is still on its way. */
+    const sayBye = (conn: DataConnection): void => {
+      void conn.send({ type: 'bye' } satisfies GuestMessage);
+      setTimeout(() => {
+        conn.close();
+        peer.destroy();
+      }, CLOSE_FLUSH_MS);
+    };
+
+    function onAbort(): void {
+      if (settled) return;
+      settle();
+      peerDown = true;
+      if (greeted && signal?.reason !== KEEP_SEAT) sayBye(greeted);
+      else peer.destroy();
+      reject(new Error('aborted' satisfies JoinFailure));
+    }
+    signal?.addEventListener('abort', onAbort);
 
     const timeout = setTimeout(() => {
       fail('network');
     }, JOIN_TIMEOUT_MS);
 
     peer.on('error', (err) => {
-      if (!settled) {
-        if (err.type === 'peer-unavailable') fail('not-found');
-        else fail('network');
-        return;
-      }
-      if (!BROKER_ERROR_TYPES.has(err.type)) firePeerDown();
+      // With the link to the host open, the broker's troubles don't matter.
+      if (greeted && BROKER_ERROR_TYPES.has(err.type)) return;
+      if (settled) firePeerDown();
+      else fail(err.type === 'peer-unavailable' ? 'not-found' : 'network');
     });
     peer.on('close', () => {
       if (settled) firePeerDown();
     });
 
     peer.on('open', () => {
+      if (settled) return;
       const conn = peer.connect(roomPeerId(normalizeRoomCode(code)), { reliable: true });
       conn.on('open', () => {
+        if (settled) return;
         // Undefined values don't survive the wire (they arrive as null) —
         // include optional keys only when they carry a value.
         const hello: Extract<GuestMessage, { type: 'hello' }> = { type: 'hello', name, deviceId };
         if (avatar !== undefined) hello.avatar = avatar;
+        greeted = conn;
         void conn.send(hello);
       });
       // When the host was last heard from. Its heartbeat arms the watch: a
@@ -1072,9 +1343,7 @@ export async function joinRoom(code: string, name: string, avatar?: string): Pro
           return;
         }
         if (!settled && data.type === 'welcome') {
-          settled = true;
-          clearTimeout(timeout);
-          trackEvent('room_join');
+          settle();
           hostWatch = setInterval(() => {
             if (hasHostBeat && Date.now() - lastHeardAt > STALE_AFTER_MS) firePeerDown();
           }, PING_INTERVAL_MS);
@@ -1094,6 +1363,13 @@ export async function joinRoom(code: string, name: string, avatar?: string): Pro
               stopHostWatch();
               conn.close();
               peer.destroy();
+            },
+            leave: () => {
+              if (peerDown) return; // the link is already gone: nobody to tell
+              peerDown = true;
+              stopHostWatch();
+              messageCb = null;
+              sayBye(conn);
             },
           });
           return;

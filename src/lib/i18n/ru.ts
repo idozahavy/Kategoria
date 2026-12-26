@@ -22,6 +22,7 @@ export const ru: LanguagePack = {
     'setup.playerName': 'Имя',
     'setup.avatar': 'Картинка',
     'setup.avatar.upload': 'Загрузить картинку',
+    'setup.avatar.unreadable': 'Не получилось открыть картинку — попробуй другую!',
     'setup.wikidata': 'Онлайн-проверка категории',
     'setup.funFact': 'Факты о словах',
     'setup.speedScoring': '⚡ Бонус за скорость',
@@ -69,6 +70,7 @@ export const ru: LanguagePack = {
     'lobby.joined.many': 'Зашли: {n}',
     'lobby.joined.other': 'Зашли: {n}',
     'lobby.opening': 'Открываем комнату…',
+    'lobby.away': 'Сейчас не в сети: {names}. Можно начинать — их место сохранится!',
     'setup.mode': 'Как будем играть?',
     'setup.mode.classic': 'Все категории, одна буква',
     'setup.mode.classic.hint': 'Как обычно — заполни каждую категорию!',
@@ -196,6 +198,10 @@ export const ru: LanguagePack = {
     'join.go': 'Войти!',
     'join.connecting': 'Заходим…',
     'join.reconnecting': 'Связь потеряна — переподключаемся…',
+    'join.reconnecting.hint':
+      'Всё ещё пробуем… Не выключайте большой экран и держись поближе к Wi-Fi.',
+    'join.leaveConfirm':
+      'Выйти из игры? Остальные продолжат без тебя. Вернуться можно по коду комнаты.',
     'join.lobby': 'Ты в игре! Ждём, когда ведущий начнёт…',
     'join.waiting': 'Отправлено! Смотри на большой экран 👀',
     'join.tryAgain': 'Попробовать снова',
@@ -216,6 +222,7 @@ export const ru: LanguagePack = {
     'room.offline': 'Комната не в сети — переподключаемся… Телефоны пока не могут войти.',
     'room.leaveConfirm': 'Выйти из игры? Все телефоны отключатся. Игру можно продолжить позже.',
     'room.leave': 'Выйти',
+    'save.failed': 'Не получилось сохранить на этом устройстве — не закрывай страницу!',
 
     'setup.voting': 'Голосование за слова',
     'setup.voting.devices': 'Голосовать на телефонах',

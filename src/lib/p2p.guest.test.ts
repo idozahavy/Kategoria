@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { type GuestSession, isHostMessage, joinRoom } from './p2p';
+import { type GuestSession, isHostMessage, joinRoom, KEEP_SEAT } from './p2p';
 import {
   type FakeConn,
   FakePeer,
@@ -112,6 +112,25 @@ describe('joinRoom handshake', () => {
     expect(isHostMessage({ type: 'ping' })).toBe(true);
   });
 
+  it("accepts 'closed' only with a round index, and a round's game id only as a short string", () => {
+    expect(isHostMessage({ type: 'closed', roundIndex: 2 })).toBe(true);
+    expect(isHostMessage({ type: 'closed' })).toBe(false);
+    const round = {
+      type: 'round',
+      roundIndex: 0,
+      roundCount: 3,
+      letter: 'A',
+      seconds: 0,
+      totalSeconds: 60,
+      categories: [],
+    };
+    expect(isHostMessage(round)).toBe(true); // an old host sends none
+    expect(isHostMessage({ ...round, gameId: 'g-1' })).toBe(true);
+    expect(isHostMessage({ ...round, gameId: null })).toBe(true);
+    expect(isHostMessage({ ...round, gameId: 7 })).toBe(false);
+    expect(isHostMessage({ ...round, gameId: 'x'.repeat(65) })).toBe(false);
+  });
+
   it('an unknown room id fails as not-found, other broker errors as network', async () => {
     const first = joinRoom('abcd', 'Ida');
     await flush();
@@ -142,6 +161,76 @@ describe('joinRoom handshake', () => {
     vi.advanceTimersByTime(12_000);
     await expect(pending).rejects.toThrow('network');
     expect(peer.destroyed).toBe(true);
+  });
+});
+
+describe('aborting a join', () => {
+  /** A join with a signal, stopped just before the host's welcome. */
+  async function connectWithSignal(): Promise<{
+    controller: AbortController;
+    pending: Promise<GuestSession>;
+    peer: FakePeer;
+    conn: FakeConn;
+  }> {
+    const controller = new AbortController();
+    const pending = joinRoom('abcd', 'Ida', undefined, controller.signal);
+    pending.catch(() => undefined);
+    await flush();
+    const peer = FakePeer.last();
+    peer.emit('open');
+    const conn = peer.connections[0]?.conn;
+    if (!conn) throw new Error('joinRoom did not connect');
+    return { controller, pending, peer, conn };
+  }
+
+  it('before the lookups are done never even opens a peer', async () => {
+    const controller = new AbortController();
+    const pending = joinRoom('abcd', 'Ida', undefined, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toThrow('aborted');
+    await flush();
+    expect(FakePeer.instances).toHaveLength(0);
+  });
+
+  it('before hello went out drops the peer at once, and says nothing when the link opens late', async () => {
+    const { controller, pending, peer, conn } = await connectWithSignal();
+    controller.abort();
+    await expect(pending).rejects.toThrow('aborted');
+    expect(peer.destroyed).toBe(true);
+    conn.emit('open');
+    expect(conn.sent).toEqual([]);
+  });
+
+  it("after hello says 'bye' and gives it 500 ms to go out: no ghost player", async () => {
+    const { controller, pending, peer, conn } = await connectWithSignal();
+    conn.emit('open');
+    controller.abort();
+    await expect(pending).rejects.toThrow('aborted');
+    expect(conn.sent.at(-1)).toEqual({ type: 'bye' });
+    conn.emit('data', { type: 'welcome', playerId: 'guest-1-1' }); // too late to matter
+    vi.advanceTimersByTime(499);
+    expect(peer.destroyed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(peer.destroyed).toBe(true);
+  });
+
+  it("keeps quiet when the device still wants its seat: a fresh attempt follows, not a 'bye'", async () => {
+    const { controller, pending, peer, conn } = await connectWithSignal();
+    conn.emit('open');
+    controller.abort(KEEP_SEAT);
+    await expect(pending).rejects.toThrow('aborted');
+    expect(conn.sent).not.toContainEqual({ type: 'bye' });
+    expect(peer.destroyed).toBe(true);
+  });
+
+  it('after the welcome leaves the session alone', async () => {
+    const { controller, pending, peer, conn } = await connectWithSignal();
+    conn.emit('open');
+    conn.emit('data', { type: 'welcome', playerId: 'guest-1-1' });
+    await pending;
+    controller.abort();
+    expect(peer.destroyed).toBe(false);
+    expect(conn.sent).not.toContainEqual({ type: 'bye' });
   });
 });
 
@@ -308,6 +397,20 @@ describe('joined session', () => {
     expect(peer.destroyed).toBe(true);
   });
 
+  it("leave() tells the host 'bye' first, then tears down without calling it a drop", async () => {
+    const { session, peer, conn } = await joined();
+    const onClose = vi.fn();
+    session.onClose(onClose);
+    session.leave();
+    expect(conn.sent.at(-1)).toEqual({ type: 'bye' });
+    expect(peer.destroyed).toBe(false);
+    vi.advanceTimersByTime(500);
+    expect(conn.closed).toBe(true);
+    expect(peer.destroyed).toBe(true);
+    conn.emit('close');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it('BUG-002: a peer error after join fires onClose exactly once, even with a cascade', async () => {
     const { session, peer } = await joined();
     const onClose = vi.fn();
@@ -326,7 +429,14 @@ describe('joined session', () => {
     const onMessage = vi.fn();
     session.onClose(onClose);
     session.onMessage(onMessage);
-    for (const type of ['network', 'server-error', 'socket-error', 'socket-closed']) {
+    // 'peer-unavailable': the broker gave up on a late ICE candidate (EXPIRE).
+    for (const type of [
+      'network',
+      'server-error',
+      'socket-error',
+      'socket-closed',
+      'peer-unavailable',
+    ]) {
       peer.emit('error', { type });
     }
     peer.dropBroker();

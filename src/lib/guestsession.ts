@@ -9,6 +9,8 @@
  */
 
 import { newId } from './game';
+import { type HeldWords, isSameRound, type RoundKey } from './guestround';
+import { readTabStorage, removeTabStorage, writeTabStorage } from './tabstorage';
 
 const SESSION_KEY = 'categories-guest';
 const DRAFT_KEY = 'categories-guest-draft';
@@ -20,37 +22,9 @@ export interface GuestSeat {
   avatar?: string;
 }
 
-export interface GuestDraft {
+/** The words of one round, typed or sent (`sent` is resent on rejoin). */
+export interface GuestDraft extends RoundKey, HeldWords {
   code: string;
-  roundIndex: number;
-  answers: Record<string, string>;
-  /** What was sent to the host, once the player tapped Done (resent on rejoin). */
-  sent: Record<string, string> | null;
-}
-
-function read(key: string): unknown {
-  try {
-    const raw = sessionStorage.getItem(key);
-    return raw === null ? null : (JSON.parse(raw) as unknown);
-  } catch {
-    return null; // storage unavailable or a corrupt entry: nothing remembered
-  }
-}
-
-function write(key: string, value: unknown): void {
-  try {
-    sessionStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // storage unavailable — a reload just won't rejoin on its own
-  }
-}
-
-function remove(key: string): void {
-  try {
-    sessionStorage.removeItem(key);
-  } catch {
-    // storage unavailable — nothing was stored
-  }
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -62,7 +36,7 @@ function isWordMap(v: unknown): v is Record<string, string> {
 }
 
 export function readGuestSeat(): GuestSeat | null {
-  const s = read(SESSION_KEY);
+  const s = readTabStorage(SESSION_KEY);
   if (!isRecord(s) || typeof s['code'] !== 'string' || typeof s['name'] !== 'string') return null;
   if (s['code'] === '' || s['name'] === '') return null;
   return {
@@ -73,43 +47,48 @@ export function readGuestSeat(): GuestSeat | null {
 }
 
 export function rememberGuestSeat(seat: GuestSeat): void {
-  write(SESSION_KEY, seat);
-}
-
-/** Left the room, or the game ended: the next reload starts fresh. */
-export function forgetGuestSeat(): void {
-  remove(SESSION_KEY);
-  remove(DRAFT_KEY);
-}
-
-/** The words saved for this room's round, if any. */
-export function readGuestDraft(code: string, roundIndex: number): GuestDraft | null {
-  const d = read(DRAFT_KEY);
-  if (!isRecord(d) || d['code'] !== code || d['roundIndex'] !== roundIndex) return null;
-  const answers = d['answers'];
-  const sent = d['sent'];
-  if (!isWordMap(answers) || (sent !== null && !isWordMap(sent))) return null;
-  return { code, roundIndex, answers, sent };
-}
-
-export function saveGuestDraft(draft: GuestDraft): void {
-  write(DRAFT_KEY, draft);
+  writeTabStorage(SESSION_KEY, seat);
 }
 
 /**
- * The round's results are in: its words are spent. Without this, a rematch in
- * the same room (whose first round has the same index) would send them again.
+ * Out of the room: the next reload doesn't go back to it. The words stay: a
+ * host that ended the game may resume it, and the round goes on where it was.
  */
+export function forgetGuestSeat(): void {
+  removeTabStorage(SESSION_KEY);
+}
+
+/** The words saved for this very round in this room, if any. */
+export function readGuestDraft(code: string, round: RoundKey): GuestDraft | null {
+  const d = readTabStorage(DRAFT_KEY);
+  if (!isRecord(d) || d['code'] !== code) return null;
+  const { gameId, letter, roundIndex, answers, sent } = d;
+  if (typeof roundIndex !== 'number') return null;
+  if (!isWordMap(answers) || (sent !== null && !isWordMap(sent))) return null;
+  const saved: RoundKey = {
+    gameId: typeof gameId === 'string' ? gameId : null,
+    // A reload can bring a new build: the one before it saved no letter.
+    letter: typeof letter === 'string' ? letter : round.letter,
+    roundIndex,
+  };
+  return isSameRound(saved, round) ? { code, ...saved, answers, sent } : null;
+}
+
+export function saveGuestDraft(draft: GuestDraft): void {
+  writeTabStorage(DRAFT_KEY, draft);
+}
+
+/** The round's results are in, or the player left on purpose: its words are spent. */
 export function forgetGuestDraft(): void {
-  remove(DRAFT_KEY);
+  removeTabStorage(DRAFT_KEY);
 }
 
 /** A short id for this tab that survives its reloads (a second tab's device-id variant). */
 export function tabId(): string {
-  const saved = read(TAB_KEY);
+  const saved = readTabStorage(TAB_KEY);
   // Bounded: it rides in the device id, which the host caps at 64 characters.
   if (typeof saved === 'string' && /^[\w-]{1,16}$/.test(saved)) return saved;
   const id = newId().slice(0, 8);
-  write(TAB_KEY, id);
+  writeTabStorage(TAB_KEY, id);
   return id;
 }

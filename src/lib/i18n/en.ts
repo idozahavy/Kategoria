@@ -22,6 +22,7 @@ export const en: LanguagePack = {
     'setup.playerName': 'Name',
     'setup.avatar': 'Picture',
     'setup.avatar.upload': 'Upload a picture',
+    'setup.avatar.unreadable': "Couldn't open that picture — try another one!",
     'setup.wikidata': 'Online category check',
     'setup.funFact': 'Fun word facts',
     'setup.speedScoring': '⚡ Speed bonus',
@@ -69,6 +70,7 @@ export const en: LanguagePack = {
     'lobby.joined.many': '{n} joined',
     'lobby.joined.other': '{n} joined',
     'lobby.opening': 'Opening a room…',
+    'lobby.away': 'Not connected right now: {names}. You can start — their place is saved!',
     'setup.mode': 'How do you want to play?',
     'setup.mode.classic': 'All categories, one letter',
     'setup.mode.classic.hint': 'The usual way — fill every category!',
@@ -195,6 +197,9 @@ export const en: LanguagePack = {
     'join.go': 'Join!',
     'join.connecting': 'Joining…',
     'join.reconnecting': 'Connection lost — reconnecting…',
+    'join.reconnecting.hint': 'Still trying… Keep the big screen on and stay close to the Wi-Fi.',
+    'join.leaveConfirm':
+      'Leave the game? The others keep playing without you. You can come back with the room code.',
     'join.lobby': "You're in! Waiting for the host to start…",
     'join.waiting': 'Sent! Look at the big screen 👀',
     'join.tryAgain': 'Try again',
@@ -215,6 +220,7 @@ export const en: LanguagePack = {
     'room.leaveConfirm':
       'Leave the game? Every phone will be disconnected. You can resume it later.',
     'room.leave': 'Leave',
+    'save.failed': "Couldn't save on this device — keep this page open!",
 
     'setup.voting': 'Word votes',
     'setup.voting.devices': 'Vote on phones',

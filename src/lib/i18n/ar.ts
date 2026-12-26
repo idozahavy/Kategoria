@@ -45,6 +45,7 @@ export const ar: LanguagePack = {
     'setup.playerName': 'الاسم',
     'setup.avatar': 'صورة',
     'setup.avatar.upload': 'رفع صورة',
+    'setup.avatar.unreadable': 'تعذّر فتح هذه الصورة — جرّب صورة أخرى!',
     'setup.wikidata': 'فحص الفئة عبر الإنترنت',
     'setup.funFact': 'حقائق ممتعة عن الكلمات',
     'setup.speedScoring': '⚡ نقاط السرعة',
@@ -92,6 +93,7 @@ export const ar: LanguagePack = {
     'lobby.joined.many': 'انضم {n} لاعبًا',
     'lobby.joined.other': 'انضم {n} لاعب',
     'lobby.opening': 'جارٍ فتح غرفة…',
+    'lobby.away': 'غير متصلين الآن: {names}. يمكنك البدء — مكانهم محفوظ!',
     'setup.mode': 'كيف تريدون اللعب؟',
     'setup.mode.classic': 'كل الفئات، حرف واحد',
     'setup.mode.classic.hint': 'الطريقة المعتادة — املأ كل فئة!',
@@ -217,6 +219,9 @@ export const ar: LanguagePack = {
     'join.go': 'انضم!',
     'join.connecting': 'جارٍ الانضمام…',
     'join.reconnecting': 'انقطع الاتصال — جارٍ إعادة الاتصال…',
+    'join.reconnecting.hint':
+      'ما زلنا نحاول… أبقِ الشاشة الكبيرة مضاءة وابقَ قريبًا من شبكة الواي فاي.',
+    'join.leaveConfirm': 'مغادرة اللعبة؟ سيواصل الآخرون اللعب من دونك. يمكنك العودة برمز الغرفة.',
     'join.lobby': 'أنت في الداخل! في انتظار أن يبدأ المضيف…',
     'join.waiting': 'أُرسلت! انظر إلى الشاشة الكبيرة 👀',
     'join.tryAgain': 'حاول مرة أخرى',
@@ -236,6 +241,7 @@ export const ar: LanguagePack = {
     'room.offline': 'الغرفة غير متصلة — جارٍ إعادة الاتصال… لا يمكن للهواتف الانضمام الآن.',
     'room.leaveConfirm': 'مغادرة اللعبة؟ ستنقطع كل الهواتف. يمكنك متابعتها لاحقًا.',
     'room.leave': 'مغادرة',
+    'save.failed': 'تعذّر الحفظ على هذا الجهاز — أبقِ هذه الصفحة مفتوحة!',
 
     'setup.voting': 'التصويت على الكلمات',
     'setup.voting.devices': 'التصويت على الهواتف',
