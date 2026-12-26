@@ -66,6 +66,11 @@ export interface GameSettings {
   validation: ValidationMode;
   categories: CategoryDef[];
   roundCount: number;
+  /**
+   * The roundCount picked in setup, kept once "one more round" changed it, so
+   * the next game starts with the original number. Absent = no extra rounds.
+   */
+  plannedRoundCount?: number;
   /** true = ignore roundCount and keep playing until someone taps "See scores". */
   isEndless?: boolean;
   /** false = skip the online Wikidata category-fit check (it can be slow). */

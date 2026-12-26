@@ -1,5 +1,5 @@
 import { addLearnedWord, getLearnedWords, removeLearnedWord } from './db';
-import { foldWord, letterRuleFailure, normalizeWord } from './game';
+import { letterRuleFailure, normalizeWord, wordKeys } from './game';
 import { getPack } from './i18n';
 import type { ValidationMode } from './types';
 import { ensureWords, getWords } from './words';
@@ -119,6 +119,22 @@ export function prefetchWordCheck(word: string, options: WordCheckOptions): void
 }
 
 /**
+ * The key a word is looked up by: spacing, punctuation and accents ignored.
+ * Its full form only, although scoring also compares without the article: with
+ * the round letter ה, any listed noun plus "the" (הכלב) would pass unseen. The
+ * group votes on those.
+ */
+function listKey(word: string): string {
+  return wordKeys(word)[0] ?? '';
+}
+
+/** Is the typed word among these list keys? */
+function hasWord(keys: Set<string>, word: string): boolean {
+  const key = listKey(word);
+  return key !== '' && keys.has(key);
+}
+
+/**
  * In-memory cache over the persistent learned-words store, one set per
  * lang:category. Holds promises so concurrent callers (review checks all words
  * at once) share one load instead of racing to overwrite each other's set.
@@ -144,7 +160,9 @@ export async function inLearnedList(
   categoryId: string,
   language: string,
 ): Promise<boolean> {
-  return (await learnedSet(language, categoryId)).has(normalizeWord(word));
+  // Keyed per lookup: the list is short, and learning or forgetting changes it.
+  const learned = await learnedSet(language, categoryId);
+  return hasWord(new Set([...learned].map(listKey)), word);
 }
 
 /** Persist a confirmed word (dictionary hit or accepted group vote) for future games. */
@@ -305,7 +323,7 @@ export async function wordFact(
     const candidates: string[] = [];
     for (const s of data.search ?? []) {
       const description = s.description;
-      if (s.match?.text?.toLocaleLowerCase() !== w) continue;
+      if (s.match?.text?.toLowerCase() !== w) continue;
       if (typeof description !== 'string' || description === '') continue;
       // Items with no description in `language` come back with a fallback
       // (usually English): "גור" -> "province of Afghanistan".
@@ -327,23 +345,24 @@ export async function wordFact(
   }
 }
 
-/** Folded (accent-free) copies of the loaded lists, built on first lookup. */
-const foldedLists = new Map<string, Set<string>>();
+/** Comparison keys of the loaded lists, built on first lookup. */
+const bundledKeys = new Map<string, Set<string>>();
 
 /**
  * Lists must be loaded first via ensureWords(); unloaded languages match
- * nothing. Accent-insensitive: "elephant" finds "éléphant", "اسد" finds "أسد".
+ * nothing. As lenient as the same-word rule: "elephant" finds "éléphant",
+ * "polar-bear" finds "polar bear", "הכלב" finds "כלב".
  */
 export function inBundledList(word: string, categoryId: string, language: string): boolean {
   const list = getWords(language)[categoryId];
   if (!list) return false;
   const key = `${language}:${categoryId}`;
-  let folded = foldedLists.get(key);
-  if (!folded) {
-    folded = new Set(list.map(foldWord));
-    foldedLists.set(key, folded);
+  let keys = bundledKeys.get(key);
+  if (!keys) {
+    keys = new Set(list.map(listKey));
+    bundledKeys.set(key, keys);
   }
-  return folded.has(foldWord(word));
+  return hasWord(keys, word);
 }
 
 /**
@@ -389,7 +408,7 @@ async function searchWikidataIds(word: string, language: string): Promise<string
     search?: { id: string; match?: { text?: string } }[];
   };
   return (data.search ?? [])
-    .filter((s) => s.match?.text?.toLocaleLowerCase() === word)
+    .filter((s) => s.match?.text?.toLowerCase() === word)
     .map((s) => s.id)
     .filter((id) => /^Q\d+$/.test(id));
 }
@@ -408,7 +427,7 @@ export async function inWikidataCategory(
 ): Promise<'fit' | 'nofit' | 'error'> {
   const target = WIKIDATA_CLASS[categoryId];
   if (target === undefined) return 'error';
-  const w = word.trim().toLocaleLowerCase();
+  const w = normalizeWord(word);
   const key = `${language}:${categoryId}:${w}`;
   const cached = wikidataCache.get(key);
   if (cached) return cached;
@@ -464,7 +483,7 @@ export function inPublicDictionary(
   word: string,
   language: string,
 ): Promise<'known' | 'unknown' | 'error'> {
-  const key = `${language}:${word.toLocaleLowerCase()}`;
+  const key = `${language}:${word.toLowerCase()}`;
   let cached = dictCache.get(key);
   if (!cached) {
     cached = lookupWiktionary(word, language).then((verdict) => {
@@ -482,7 +501,7 @@ async function lookupWiktionary(
 ): Promise<'known' | 'unknown' | 'error'> {
   try {
     const url = `https://${language}.wiktionary.org/w/api.php?action=query&titles=${encodeURIComponent(
-      word.toLocaleLowerCase(),
+      word.toLowerCase(),
     )}&format=json&origin=*`;
     const res = await fetch(url, { signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS) });
     if (!res.ok) return 'error';

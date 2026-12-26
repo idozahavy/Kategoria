@@ -111,6 +111,26 @@ export function startNextRound(state: GameState): RoundState | null {
   return round;
 }
 
+/**
+ * "One more round" on an ended game: it runs for exactly one round more, even
+ * when it was ended early. The count picked in setup is kept for the next game.
+ */
+export function addExtraRound(state: GameState): RoundState | null {
+  const { settings } = state;
+  state.status = 'playing';
+  if (settings.isEndless !== true) {
+    settings.plannedRoundCount ??= settings.roundCount;
+    settings.roundCount = state.rounds.length + 1;
+  }
+  return startNextRound(state);
+}
+
+/** These settings for a new game: the round count picked in setup, without any extra rounds. */
+export function plannedSettings(settings: GameSettings): GameSettings {
+  const { plannedRoundCount, ...rest } = settings;
+  return { ...rest, roundCount: plannedRoundCount ?? settings.roundCount };
+}
+
 export function setAnswer(
   round: RoundState,
   playerId: string,
@@ -130,26 +150,53 @@ export function setAnswer(
   }
 }
 
-/** Canonical form for comparing player words: trimmed, locale-lowercased. */
+/**
+ * Canonical form for comparing player words: trimmed, lowercased. Never by the
+ * device's locale: a Turkish phone would turn "Iguana" into "ıguana".
+ */
 export function normalizeWord(word: string): string {
-  return word.trim().toLocaleLowerCase();
+  return word.trim().toLowerCase();
 }
 
 /**
+ * Spellings that kids and keyboards swap but that don't decompose into a base
+ * letter plus a mark. The dotless ı is here for words learned on a Turkish
+ * device, back when words were lowercased by the device's locale.
+ */
+const INTERCHANGEABLE: Record<string, string> = {
+  ٱ: 'ا',
+  ة: 'ه',
+  ى: 'ي',
+  œ: 'oe',
+  æ: 'ae',
+  ı: 'i',
+};
+const INTERCHANGEABLE_LETTERS = new RegExp(`[${Object.keys(INTERCHANGEABLE).join('')}]`, 'gu');
+
+/**
  * Normalized word with accents and other combining marks removed (é→e, ё→е,
- * Hebrew niqqud), and every Arabic alef form (أ إ آ ٱ) read as plain ا — kids
- * and keyboards write these interchangeably, and the round letters carry none.
+ * Hebrew niqqud, the Arabic alef forms أ إ آ→ا) and interchangeable letters
+ * read as one — the round letters carry none of these.
  */
 export function foldWord(word: string): string {
   return normalizeWord(word)
     .normalize('NFD')
     .replace(/\p{M}/gu, '')
-    .replace(/ٱ/gu, 'ا')
+    .replace(INTERCHANGEABLE_LETTERS, (l) => INTERCHANGEABLE[l] ?? l)
     .normalize('NFC');
 }
 
-/** Does the word start with the round letter (case- and accent-insensitive)? */
+/** Letters of their own in the alphabet, although they decompose like an accented и and n. */
+const DISTINCT_LETTERS = new Set(['й', 'ñ']);
+
+/**
+ * Does the word start with the round letter? Case- and accent-insensitive
+ * (ё counts for Е, é for E), but й is not И and ñ is not N.
+ */
 export function matchesLetter(word: string, letter: string): boolean {
+  const first = normalizeWord(word).normalize('NFC').charAt(0);
+  const wanted = normalizeWord(letter).normalize('NFC').charAt(0);
+  if (DISTINCT_LETTERS.has(first) || DISTINCT_LETTERS.has(wanted)) return first === wanted;
   return foldWord(word).startsWith(foldWord(letter));
 }
 
@@ -181,7 +228,7 @@ const ARTICLES = [
 /**
  * Comparison keys for "did two players write the same word": folded, with
  * spaces and punctuation dropped (ice cream = ice-cream), plus the form
- * without a leading article (הכלב = כלב, الأسد = أسد).
+ * without a leading article (הכלב = כלב, الأسد = أسد). The full form is first.
  */
 export function wordKeys(word: string): string[] {
   const base = foldWord(word).replace(/[\s\p{P}\p{S}]/gu, '');
@@ -205,17 +252,26 @@ export function isSameWord(a: string, b: string): boolean {
  * least one word still standing earns a rank — racing to submit an empty or
  * all-wrong sheet must not shave points off everyone else. Players without a
  * rank (no time, no valid word, bots) all share the last rank.
+ *
+ * Equal times share a rank, and a time never counts past the timer: players
+ * who ran out the clock finished together, however many ms apart they arrived.
  */
 function speedRanks(state: GameState, round: RoundState): Map<string, number> {
-  const times = round.finishTimes ?? {};
+  const { timerSeconds } = state.settings;
+  const cap = timerSeconds ? timerSeconds * 1000 : Infinity;
   const hasValidWord = (playerId: string): boolean =>
     round.answers.some((a) => a.playerId === playerId && a.word !== '' && a.status !== 'invalid');
-  const ranked = state.players
-    .filter((p) => times[p.id] !== undefined && hasValidWord(p.id))
-    .sort((a, b) => (times[a.id] ?? 0) - (times[b.id] ?? 0));
+  const times = new Map<string, number>();
+  for (const { id } of state.players) {
+    const time = round.finishTimes?.[id];
+    if (time !== undefined && hasValidWord(id)) times.set(id, Math.min(time, cap));
+  }
   const ranks = new Map<string, number>();
-  ranked.forEach((p, i) => ranks.set(p.id, i));
-  for (const p of state.players) if (!ranks.has(p.id)) ranks.set(p.id, ranked.length);
+  for (const { id } of state.players) {
+    const time = times.get(id);
+    const faster = [...times.values()].filter((t) => time === undefined || t < time);
+    ranks.set(id, faster.length);
+  }
   return ranks;
 }
 
@@ -305,15 +361,21 @@ export function currentResults(state: GameState): RecordedResult[] {
     .map((p) => ({ playerId: p.id, points: totals.get(p.id) ?? 0, won: countsAsWin(state, p.id) }));
 }
 
+/** What a game already added to lifetime stats. */
+export type StatsBaseline = Pick<GameState, 'hasRecordedStats' | 'recordedResults'>;
+
 /**
  * What ending this game adds to lifetime stats. The first end adds a whole
  * game; a revived game ("one more round") ending again only moves points and
  * wins by the difference from what it recorded last time.
+ *
+ * `baseline` is what was recorded so far, when something knows better than
+ * this copy of the game: another tab may have ended the same game already.
  */
-export function statsChanges(state: GameState): StatsChange[] {
+export function statsChanges(state: GameState, baseline: StatsBaseline = state): StatsChange[] {
   // Saved before results were tracked: already counted, and no baseline to diff.
-  if (state.hasRecordedStats === true && state.recordedResults === undefined) return [];
-  const previous = new Map((state.recordedResults ?? []).map((r) => [r.playerId, r]));
+  if (baseline.hasRecordedStats === true && baseline.recordedResults === undefined) return [];
+  const previous = new Map((baseline.recordedResults ?? []).map((r) => [r.playerId, r]));
   return currentResults(state)
     .map((now) => {
       const before = previous.get(now.playerId);

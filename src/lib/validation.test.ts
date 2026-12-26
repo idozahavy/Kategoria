@@ -62,6 +62,25 @@ describe('inBundledList', () => {
     expect(inBundledList('Éléphant', 'animal', 'fr')).toBe(true);
   });
 
+  it('finds a word however its apostrophe, hyphen or final ة was typed', async () => {
+    await Promise.all([ensureWords('en'), ensureWords('he'), ensureWords('ar'), ensureWords('fr')]);
+    expect(inBundledList("ג'ירפה", 'animal', 'he')).toBe(true);
+    expect(inBundledList('ג׳ירפה', 'animal', 'he')).toBe(true);
+    expect(inBundledList('ג’ירפה', 'animal', 'he')).toBe(true);
+    expect(inBundledList('polar-bear', 'animal', 'en')).toBe(true);
+    expect(inBundledList('بطه', 'animal', 'ar')).toBe(true);
+    expect(inBundledList('oeuf', 'food', 'fr')).toBe(true);
+  });
+
+  it('leaves "the" plus a listed word to the vote, and never strips a list word', async () => {
+    await ensureWords('he');
+    expect(inBundledList('כלב', 'animal', 'he')).toBe(true);
+    expect(inBundledList('הכלב', 'animal', 'he')).toBe(false);
+    expect(inBundledList('הודו', 'country', 'he')).toBe(true);
+    expect(inBundledList('ודו', 'country', 'he')).toBe(false);
+    expect(inBundledList('!?', 'animal', 'he')).toBe(false);
+  });
+
   it('accepts an accented first letter against the plain round letter', async () => {
     await expect(
       checkWord('éléphant', { categoryId: 'animal', letter: 'E', language: 'fr', mode: 'bundled' }),

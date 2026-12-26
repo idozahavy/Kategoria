@@ -52,7 +52,8 @@
   {/if}
   {#if delta !== undefined && delta > 0}
     <span class="delta">
-      <span aria-hidden={deltaLabel !== undefined}>+{delta}</span>
+      <!-- dir="ltr": in Hebrew and Arabic the plus would land after the number. -->
+      <span dir="ltr" aria-hidden={deltaLabel !== undefined}>+{delta}</span>
       {#if deltaLabel !== undefined}<span class="visually-hidden">{deltaLabel}</span>{/if}
     </span>
   {/if}

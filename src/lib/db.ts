@@ -35,9 +35,14 @@ const PROFILE_STORE = 'profiles';
 
 let dbPromise: Promise<IDBPDatabase<GameDB>> | null = null;
 
+/**
+ * The shared connection, opened on first use. One that failed to open or was
+ * lost is forgotten, so the next call opens a new one instead of failing for
+ * as long as the page stays open.
+ */
 function db(): Promise<IDBPDatabase<GameDB>> {
   if (!dbPromise) {
-    dbPromise = openDB(DB_NAME, 3, {
+    const opening: Promise<IDBPDatabase<GameDB>> = openDB<GameDB>(DB_NAME, 3, {
       upgrade(database, oldVersion) {
         if (oldVersion < 1) {
           const store = database.createObjectStore(STORE, { keyPath: 'id' });
@@ -50,7 +55,23 @@ function db(): Promise<IDBPDatabase<GameDB>> {
           database.createObjectStore(PROFILE_STORE, { keyPath: 'key' });
         }
       },
+      // The browser dropped the connection (storage cleared, backend crash).
+      terminated: () => {
+        forget();
+      },
+      // Another tab runs a newer version: it can't upgrade while this is open.
+      blocking: () => {
+        forget();
+        void opening.then((database) => {
+          database.close();
+        });
+      },
     });
+    const forget = (): void => {
+      if (dbPromise === opening) dbPromise = null;
+    };
+    opening.catch(forget);
+    dbPromise = opening;
   }
   return dbPromise;
 }
@@ -116,8 +137,11 @@ export async function listProfiles(): Promise<PlayerProfile[]> {
   return all.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/** Remember (or refresh) a player's name + avatar when a game starts. */
-export async function touchProfile(name: string, avatar: string | undefined): Promise<void> {
+/**
+ * Remember (or refresh) a player's name + avatar when a game starts.
+ * `avatar`: undefined leaves the remembered picture alone, null removes it.
+ */
+export async function touchProfile(name: string, avatar: string | null | undefined): Promise<void> {
   const key = profileKey(name);
   if (key === '') return;
   const d = await db();
@@ -131,7 +155,8 @@ export async function touchProfile(name: string, avatar: string | undefined): Pr
     updatedAt: 0,
   };
   profile.name = name.trim();
-  if (avatar !== undefined) profile.avatar = avatar;
+  if (avatar === null) delete profile.avatar;
+  else if (avatar !== undefined) profile.avatar = avatar;
   profile.updatedAt = Date.now();
   await d.put(PROFILE_STORE, profile);
 }
@@ -150,9 +175,17 @@ export async function recordGameResult(name: string, change: StatsChange): Promi
   await d.put(PROFILE_STORE, profile);
 }
 
+/**
+ * Store the game. Results another tab already recorded for it are kept when
+ * this copy has none: a tab that loaded the game before it ended would erase
+ * them, and the leaderboard would count the game again.
+ */
 export async function saveGame(state: GameState): Promise<void> {
   state.updatedAt = Date.now();
-  await (await db()).put(STORE, state);
+  const tx = (await db()).transaction(STORE, 'readwrite');
+  const recordedResults = state.recordedResults ?? (await tx.store.get(state.id))?.recordedResults;
+  const row = recordedResults === undefined ? state : { ...state, recordedResults };
+  await Promise.all([tx.store.put(row), tx.done]);
 }
 
 export async function loadGame(id: string): Promise<GameState | undefined> {

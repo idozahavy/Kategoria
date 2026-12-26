@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { recordGameResult, saveGame } from '../lib/db';
+  import { loadGame, recordGameResult } from '../lib/db';
   import {
+    addExtraRound,
     createGame,
     currentResults,
     isFinished,
+    plannedSettings,
     roundPoints,
     startNextRound,
+    type StatsBaseline,
     statsChanges,
     totalScores,
     winnerIds,
@@ -14,7 +17,8 @@
   import { getActiveRoom, setActiveRoom, type StandingRow, wireAvatar } from '../lib/p2p';
   import { resultsText, shareText } from '../lib/share';
   import { playFanfare, vibrate } from '../lib/sound';
-  import { game, screen, setupTemplate, updateGame } from '../lib/stores';
+  import { game, persistGame, screen, setupTemplate, updateGame } from '../lib/stores';
+  import type { GameState } from '../lib/types';
   import Button from '../lib/ui/Button.svelte';
   import Card from '../lib/ui/Card.svelte';
   import Confetti from '../lib/ui/Confetti.svelte';
@@ -33,12 +37,16 @@
   /** Ends the game for real: lifetime stats land and the fanfare plays. */
   function finalize(): void {
     const g = $game;
+    // The status is set below, before anything is awaited: a second call stops here.
     if (!g || g.status === 'finished') return;
-    // A revived game only moves the leaderboard by what the extra rounds changed.
-    for (const change of statsChanges(g)) {
-      const player = g.players.find((p) => p.id === change.playerId);
-      if (player) void recordGameResult(player.name, change);
-    }
+    // Both before updateGame, which changes `g` and overwrites the save: the
+    // read is queued first, so it still sees what another tab recorded.
+    const own: StatsBaseline = {
+      hasRecordedStats: g.hasRecordedStats,
+      recordedResults: g.recordedResults,
+    };
+    const saved = loadGame(g.id);
+    void recordStats(g, own, saved);
     const results = currentResults(g);
     playFanfare();
     vibrate(200);
@@ -48,6 +56,43 @@
         s.recordedResults = results;
       }
     });
+  }
+
+  /**
+   * Moves the leaderboard by what this game adds to what it already recorded:
+   * a revived game counts only its extra rounds, and a game open in two tabs
+   * counts once. Without a readable save, this tab's own copy decides.
+   */
+  async function recordStats(
+    ended: GameState,
+    own: StatsBaseline,
+    saved: Promise<GameState | undefined>,
+  ): Promise<void> {
+    const stored = await saved.catch(() => undefined);
+    const recordedResults = stored?.recordedResults ?? own.recordedResults;
+    try {
+      for (const change of statsChanges(ended, { ...own, recordedResults })) {
+        const player = ended.players.find((p) => p.id === change.playerId);
+        if (player) await recordGameResult(player.name, change);
+      }
+    } catch (error) {
+      console.error('Saving the leaderboard failed', error);
+    }
+  }
+
+  // "End game" swaps the buttons under the finger: the second half of a double
+  // tap would land on "Home" (or whatever took its place) and leave the results,
+  // which can't be reopened.
+  const END_ARM_MS = 700;
+  let endTappedAt = 0;
+
+  function endGame(): void {
+    endTappedAt = Date.now();
+    finalize();
+  }
+
+  function isEndTapSettling(): boolean {
+    return Date.now() - endTappedAt < END_ARM_MS;
   }
 
   // A game that played all its rounds is over the moment it lands here.
@@ -95,12 +140,10 @@
 
   /** The scoreboard never traps a game: even an ended one can pick up again. */
   function oneMoreRound(): void {
-    if (advancing) return;
+    if (advancing || isEndTapSettling()) return;
     advancing = true;
     updateGame((g) => {
-      g.status = 'playing';
-      if (g.settings.isEndless !== true) g.settings.roundCount += 1;
-      startNextRound(g);
+      addExtraRound(g);
     });
     screen.set('round');
   }
@@ -161,11 +204,11 @@
   });
 
   function playAgain() {
-    if (!$game) return;
-    const fresh = createGame($game.settings, $game.players);
+    if (!$game || isEndTapSettling()) return;
+    const fresh = createGame(plannedSettings($game.settings), $game.players);
     startNextRound(fresh);
     game.set(fresh);
-    void saveGame(fresh);
+    persistGame(fresh);
     screen.set('round');
   }
 
@@ -189,12 +232,14 @@
 
   /** Back to the setup wizard with this game's players and settings filled in. */
   function changeSetup(): void {
-    if (!$game) return;
-    setupTemplate.set(structuredClone({ settings: $game.settings, players: $game.players }));
+    if (!$game || isEndTapSettling()) return;
+    const settings = plannedSettings($game.settings);
+    setupTemplate.set(structuredClone({ settings, players: $game.players }));
     screen.set('new-game');
   }
 
   function goHome() {
+    if (isEndTapSettling()) return;
     updateGame((g) => {
       g.status = 'finished';
     });
@@ -279,7 +324,7 @@
         <Button variant="ghost" block onclick={stopAutoNext}>{stopAutoText}</Button>
       {/if}
       <!-- Quiet on purpose: ending early shouldn't compete with playing on. -->
-      <Button variant="ghost" block onclick={finalize}>{$t('score.endGame')}</Button>
+      <Button variant="ghost" block onclick={endGame}>{$t('score.endGame')}</Button>
     </div>
   {/if}
 {/if}

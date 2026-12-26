@@ -68,6 +68,24 @@ describe('inLearnedList', () => {
     expect(getLearnedWords).toHaveBeenCalledWith('en', 'food');
   });
 
+  it('finds a learned word however its spacing, punctuation or accents were typed', async () => {
+    vi.mocked(getLearnedWords).mockResolvedValue(['polar bear', "ג'ירפה", 'כלב', 'הודו', 'crème']);
+    const { inLearnedList } = await loadValidation();
+    await expect(inLearnedList('Polar-Bear', 'animal', 'en')).resolves.toBe(true);
+    await expect(inLearnedList('ג׳ירפה', 'animal', 'en')).resolves.toBe(true);
+    await expect(inLearnedList('הכלב', 'animal', 'en')).resolves.toBe(false);
+    await expect(inLearnedList('creme', 'animal', 'en')).resolves.toBe(true);
+    // The learned word is not stripped: "הודו" never vouches for "ודו".
+    await expect(inLearnedList('ודו', 'animal', 'en')).resolves.toBe(false);
+    await expect(inLearnedList('!?', 'animal', 'en')).resolves.toBe(false);
+  });
+
+  it('still finds words a Turkish device stored with a dotless ı', async () => {
+    vi.mocked(getLearnedWords).mockResolvedValue(['ıguana']);
+    const { inLearnedList } = await loadValidation();
+    await expect(inLearnedList('Iguana', 'animal', 'en')).resolves.toBe(true);
+  });
+
   it('behaves as if nothing was learned when storage is unavailable', async () => {
     vi.mocked(getLearnedWords).mockRejectedValue(new Error('blocked'));
     const { inLearnedList } = await loadValidation();
@@ -83,6 +101,16 @@ describe('forgetWord', () => {
     await forgetWord('en', 'animal', ' Okapi ');
     await expect(inLearnedList('okapi', 'animal', 'en')).resolves.toBe(false);
     expect(removeLearnedWord).toHaveBeenCalledWith('en', 'animal', 'okapi');
+  });
+
+  it('leaves another spelling that was learned on its own', async () => {
+    vi.mocked(getLearnedWords).mockResolvedValue(['polar bear', 'polar-bear']);
+    const { forgetWord, inLearnedList } = await loadValidation();
+    await expect(inLearnedList('polar bear', 'animal', 'en')).resolves.toBe(true);
+    await forgetWord('en', 'animal', 'polar bear');
+    await expect(inLearnedList('polar bear', 'animal', 'en')).resolves.toBe(true);
+    await forgetWord('en', 'animal', 'polar-bear');
+    await expect(inLearnedList('polar bear', 'animal', 'en')).resolves.toBe(false);
   });
 
   it('still removes from storage when the word was never loaded into memory', async () => {

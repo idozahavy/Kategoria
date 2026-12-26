@@ -3,6 +3,7 @@ import { webcrypto } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  addExtraRound,
   countsAsWin,
   createGame,
   currentResults,
@@ -16,6 +17,7 @@ import {
   matchesLetter,
   newId,
   normalizeWord,
+  plannedSettings,
   roundPoints,
   scoreRound,
   screenForGame,
@@ -76,6 +78,20 @@ describe('normalizeWord', () => {
   it('trims and lowercases', () => {
     expect(normalizeWord('  Dog ')).toBe('dog');
     expect(normalizeWord('ÉCLAIR')).toBe('éclair');
+  });
+
+  it('ignores the device locale (a Turkish phone lowercases I to a dotless ı)', () => {
+    const spy = vi.spyOn(String.prototype, 'toLocaleLowerCase').mockImplementation(function (
+      this: string,
+    ) {
+      return this.replace(/I/g, 'ı').toLowerCase();
+    });
+    try {
+      expect(normalizeWord('Iguana')).toBe('iguana');
+      expect(matchesLetter('iguana', 'I')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -369,6 +385,35 @@ describe('accent-insensitive letters', () => {
   it('strips Hebrew niqqud', () => {
     expect(foldWord('כֶּלֶב')).toBe('כלב');
   });
+
+  it('spells out the œ and æ ligatures', () => {
+    expect(matchesLetter('œuf', 'O')).toBe(true);
+    expect(matchesLetter('Œillet', 'o')).toBe(true);
+    expect(matchesLetter('æsir', 'A')).toBe(true);
+    expect(matchesLetter('œuf', 'E')).toBe(false);
+    expect(isSameWord('œuf', 'Oeuf')).toBe(true);
+  });
+
+  it('reads Arabic ة as ه and ى as ي', () => {
+    expect(isSameWord('بطة', 'بطه')).toBe(true);
+    expect(isSameWord('أفعى', 'افعي')).toBe(true);
+    expect(isSameWord('بطة', 'بطل')).toBe(false);
+  });
+
+  it('keeps й and ñ apart from И and N as round letters, but not as spelling', () => {
+    expect(matchesLetter('йогурт', 'И')).toBe(false);
+    expect(matchesLetter('Йога', 'и')).toBe(false);
+    expect(matchesLetter('ñandú', 'N')).toBe(false);
+    // The same letter typed as a base letter plus a combining mark.
+    expect(matchesLetter('йогурт'.normalize('NFD'), 'И')).toBe(false);
+    expect(matchesLetter('йогурт', 'Й')).toBe(true);
+    expect(matchesLetter('игра', 'Й')).toBe(false);
+    expect(matchesLetter('игра', 'И')).toBe(true);
+    expect(matchesLetter('naranja', 'N')).toBe(true);
+    // Past the first letter it is still just spelling.
+    expect(isSameWord('чай', 'чаи')).toBe(true);
+    expect(isSameWord('piña', 'pina')).toBe(true);
+  });
 });
 
 describe('isSameWord', () => {
@@ -411,6 +456,38 @@ describe('speed scoring rank', () => {
     expect(points.get('p1')).toBe(0);
     expect(points.get('p2')).toBe(10); // fastest valid sheet
     expect(points.get('p3')).toBe(9);
+  });
+
+  /** Points per player when everyone wrote their own valid word. */
+  function speedPoints(
+    timerSeconds: number | null,
+    finishTimes: Record<string, number>,
+  ): (number | undefined)[] {
+    const words = ['ant', 'ape', 'asp', 'auk'];
+    const state = createGame(makeSettings({ hasSpeedScoring: true, timerSeconds }), makePlayers(4));
+    const round = makeRound(
+      0,
+      state.players.map((p, i) => answer(p.id, 'animal', words[i] ?? '')),
+      { finishTimes },
+    );
+    scoreRound(state, round);
+    return round.answers.map((a) => a.points);
+  }
+
+  it('players who all ran out the clock share a rank, whatever the milliseconds say', () => {
+    expect(speedPoints(60, { p1: 30_000, p2: 60_012, p3: 60_340, p4: 61_005 })).toEqual([
+      10, 9, 9, 9,
+    ]);
+  });
+
+  it('a tie does not hide the players who were faster than the next one', () => {
+    expect(speedPoints(null, { p1: 1000, p2: 1000, p3: 2000 })).toEqual([10, 10, 8, 7]);
+  });
+
+  it('without a timer nothing is capped', () => {
+    expect(speedPoints(null, { p1: 60_000, p2: 60_012, p3: 90_000, p4: 90_001 })).toEqual([
+      10, 9, 8, 7,
+    ]);
   });
 });
 
@@ -528,6 +605,69 @@ describe('statsChanges', () => {
     const state = withRounds([[10, 5]]);
     state.hasRecordedStats = true;
     expect(statsChanges(state)).toEqual([]);
+  });
+
+  it('a second tab ending the same game measures from what the first one recorded', () => {
+    const state = withRounds([[10, 5]]);
+    expect(statsChanges(state, { recordedResults: currentResults(state) })).toEqual([]);
+    const other = [
+      { playerId: 'p1', points: 4, won: false },
+      { playerId: 'p2', points: 5, won: true },
+    ];
+    expect(statsChanges(state, { recordedResults: other })).toEqual([
+      { playerId: 'p1', games: 0, wins: 1, points: 6 },
+      { playerId: 'p2', games: 0, wins: -1, points: 0 },
+    ]);
+  });
+});
+
+describe('one more round', () => {
+  /** A game whose first `played` rounds are scored. */
+  function played(settings: Partial<GameSettings>, rounds: number): GameState {
+    const state = createGame(makeSettings(settings), makePlayers(2));
+    for (let i = 0; i < rounds; i++) state.rounds.push(makeRound(i, [], { phase: 'done' }));
+    state.status = 'finished';
+    return state;
+  }
+
+  it('plays exactly one more, then the game is over again', () => {
+    const state = played({ roundCount: 3 }, 3);
+    const extra = addExtraRound(state);
+    expect(state.status).toBe('playing');
+    expect(state.settings.roundCount).toBe(4);
+    if (!extra) throw new Error('round missing');
+    expect(isFinished(state)).toBe(false);
+    extra.phase = 'done';
+    expect(isFinished(state)).toBe(true);
+  });
+
+  it('a game ended early gets one round, not all the ones it skipped', () => {
+    const state = played({ roundCount: 5 }, 2);
+    addExtraRound(state);
+    expect(state.settings.roundCount).toBe(3);
+    expect(plannedSettings(state.settings).roundCount).toBe(5);
+  });
+
+  it('the next game starts with the planned number, however many extras were played', () => {
+    const state = played({ roundCount: 3 }, 3);
+    for (let i = 0; i < 3; i++) {
+      const extra = addExtraRound(state);
+      if (extra) extra.phase = 'done';
+    }
+    expect(state.settings.roundCount).toBe(6);
+    const next = plannedSettings(state.settings);
+    expect(next).toEqual(makeSettings({ roundCount: 3 }));
+    expect(state.settings.roundCount).toBe(6); // the finished game keeps its own count
+  });
+
+  it('settings without a planned count (old saves) are passed on as they are', () => {
+    expect(plannedSettings(makeSettings({ roundCount: 7 })).roundCount).toBe(7);
+  });
+
+  it('an endless game just goes on', () => {
+    const state = played({ roundCount: 3, isEndless: true }, 5);
+    expect(addExtraRound(state)?.index).toBe(5);
+    expect(state.settings).toEqual(makeSettings({ roundCount: 3, isEndless: true }));
   });
 });
 
